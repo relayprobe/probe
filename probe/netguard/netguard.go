@@ -26,6 +26,7 @@ var blockedPrefixes = mustParsePrefixes([]string{
 	"172.16.0.0/12",   // RFC1918
 	"192.0.0.0/24",    // IETF protocol assignments
 	"192.0.2.0/24",    // TEST-NET-1
+	"192.88.99.0/24",  // 6to4 relay anycast (RFC 7526)
 	"192.168.0.0/16",  // RFC1918
 	"198.18.0.0/15",   // Benchmarking
 	"198.51.100.0/24", // TEST-NET-2
@@ -33,13 +34,18 @@ var blockedPrefixes = mustParsePrefixes([]string{
 	"224.0.0.0/4",     // Multicast
 	"240.0.0.0/4",     // Reserved
 	"255.255.255.255/32",
-	"::/128",
-	"::1/128",       // IPv6 loopback
-	"fc00::/7",      // Unique local
-	"fe80::/10",     // Link-local
-	"ff00::/8",      // Multicast
-	"2001:db8::/32", // Documentation
-	"100::/64",      // Discard
+	"::/96",          // Deprecated IPv4-compatible IPv6
+	"::/128",         // Unspecified
+	"::1/128",        // IPv6 loopback
+	"64:ff9b::/96",   // IPv4/IPv6 translation NAT64 (RFC 6052)
+	"64:ff9b:1::/48", // Local-use IPv4/IPv6 translation (RFC 8215)
+	"2001::/32",      // Teredo tunneling
+	"2002::/16",      // 6to4 tunneling
+	"fc00::/7",       // Unique local
+	"fe80::/10",      // Link-local
+	"ff00::/8",       // Multicast
+	"2001:db8::/32",  // Documentation
+	"100::/64",       // Discard
 })
 
 func mustParsePrefixes(raw []string) []netip.Prefix {

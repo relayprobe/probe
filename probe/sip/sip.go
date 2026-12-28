@@ -56,8 +56,29 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 	port := opts.Port
 	if h, p, err := net.SplitHostPort(host); err == nil {
 		host = h
-		if pn, err := strconv.Atoi(p); err == nil && pn > 0 && pn <= 65535 {
-			port = pn
+		pn, err := strconv.Atoi(p)
+		if err != nil || pn < 1 || pn > 65535 {
+			return probe.CheckResult{
+				Kind:       "sip",
+				Target:     opts.Host,
+				Transport:  strings.ToUpper(transport),
+				Status:     probe.StatusDown,
+				Summary:    fmt.Sprintf("Invalid SIP port %q", p),
+				CheckedAt:  start.UTC(),
+				TotalRTTMs: time.Since(start).Milliseconds(),
+			}
+		}
+		port = pn
+	}
+	if host == "" || strings.ContainsAny(host, "\r\n \t@<>") {
+		return probe.CheckResult{
+			Kind:       "sip",
+			Target:     opts.Host,
+			Transport:  strings.ToUpper(transport),
+			Status:     probe.StatusDown,
+			Summary:    "Invalid SIP hostname",
+			CheckedAt:  start.UTC(),
+			TotalRTTMs: time.Since(start).Milliseconds(),
 		}
 	}
 	if port <= 0 {
@@ -249,17 +270,19 @@ func readSIPResponse(conn net.Conn, isUDP bool) (statusLine, server string, err 
 		return statusLine, server, nil
 	}
 
-	br := bufio.NewReader(conn)
+	br := bufio.NewReaderSize(conn, 16*1024)
 	first, err := br.ReadString('\n')
 	if err != nil {
 		return "", "", err
 	}
 	statusLine = strings.TrimSpace(first)
-	for i := 0; i < 40; i++ {
+	totalBytes := len(first)
+	for totalBytes < 16*1024 {
 		line, err := br.ReadString('\n')
 		if err != nil {
 			break
 		}
+		totalBytes += len(line)
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			break
