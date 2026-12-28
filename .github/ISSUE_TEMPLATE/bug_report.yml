@@ -1,0 +1,26 @@
+name: Bug report
+description: Report a reproducible bug in tempophone-probe CLI or library
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug and the expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        tempophone-probe turn turns:example.com:5349 --json
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit
+      placeholder: v0.2.0
+    validations:
+      required: true
