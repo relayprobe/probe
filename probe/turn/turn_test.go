@@ -1,7 +1,11 @@
 package turn
 
 import (
+	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/md5"
+	"crypto/sha1"
 	"encoding/binary"
 	"net"
 	"testing"
@@ -172,5 +176,140 @@ func TestParseXORAddressIPv6(t *testing.T) {
 	got, ok := parseXORAddress(attr, txID)
 	if !ok || got != "[2606:4700:4700::1111]:3478" {
 		t.Fatalf("parseXORAddress IPv6 = (%q, %v), want [2606:4700:4700::1111]:3478", got, ok)
+	}
+}
+
+func TestAuthenticatedTURNAllocate(t *testing.T) {
+	const (
+		wantUser  = "alice"
+		wantPass  = "secret"
+		wantRealm = "tempophone.test"
+		wantNonce = "nonce123"
+	)
+
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+
+	buildAttr := func(typ uint16, val []byte) []byte {
+		pad := (4 - (len(val) % 4)) % 4
+		out := make([]byte, 4+len(val)+pad)
+		binary.BigEndian.PutUint16(out[0:2], typ)
+		binary.BigEndian.PutUint16(out[2:4], uint16(len(val)))
+		copy(out[4:], val)
+		return out
+	}
+	buildResp := func(msgType uint16, txID [12]byte, body []byte) []byte {
+		pkt := make([]byte, 20+len(body))
+		binary.BigEndian.PutUint16(pkt[0:2], msgType)
+		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(body)))
+		binary.BigEndian.PutUint32(pkt[4:8], stunMagicCookie)
+		copy(pkt[8:20], txID[:])
+		copy(pkt[20:], body)
+		return pkt
+	}
+	verifyMI := func(pkt []byte, gotMI []byte) bool {
+		if len(gotMI) != 20 || len(pkt) < 20+24 {
+			return false
+		}
+		signed := pkt[:len(pkt)-24]
+		key := md5.Sum([]byte(wantUser + ":" + wantRealm + ":" + wantPass))
+		mac := hmac.New(sha1.New, key[:])
+		mac.Write(signed)
+		return bytes.Equal(mac.Sum(nil), gotMI)
+	}
+
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil || n < 20 {
+				return
+			}
+			pkt := buf[:n]
+			msgType := binary.BigEndian.Uint16(pkt[0:2])
+			var txID [12]byte
+			copy(txID[:], pkt[8:20])
+
+			switch msgType {
+			case stunMsgBindingRequest:
+				var body []byte
+				val := make([]byte, 8)
+				val[1] = 0x01
+				binary.BigEndian.PutUint16(val[2:4], 54321^uint16(stunMagicCookie>>16))
+				var c [4]byte
+				binary.BigEndian.PutUint32(c[:], stunMagicCookie)
+				ip := [4]byte{203, 0, 113, 42}
+				for i := 0; i < 4; i++ {
+					val[4+i] = ip[i] ^ c[i]
+				}
+				body = append(body, buildAttr(attrXORMappedAddress, val)...)
+				_, _ = pc.WriteTo(buildResp(stunMsgBindingResponse, txID, body), addr)
+
+			case stunMsgAllocateRequest:
+				_, attrs, pErr := parseSTUNMessage(pkt, txID)
+				if pErr != nil {
+					continue
+				}
+				mi, hasMI := attrs[attrMessageIntegrity]
+				if !hasMI {
+					var body []byte
+					body = append(body, buildAttr(attrErrorCode, append([]byte{0, 0, 4, 1}, []byte("Unauthorized")...))...)
+					body = append(body, buildAttr(attrRealm, []byte(wantRealm))...)
+					body = append(body, buildAttr(attrNonce, []byte(wantNonce))...)
+					_, _ = pc.WriteTo(buildResp(stunMsgAllocateError, txID, body), addr)
+					continue
+				}
+
+				if string(attrs[attrUsername]) == wantUser &&
+					string(attrs[attrRealm]) == wantRealm &&
+					string(attrs[attrNonce]) == wantNonce &&
+					verifyMI(pkt, mi) {
+					val := make([]byte, 8)
+					val[1] = 0x01
+					binary.BigEndian.PutUint16(val[2:4], 49152^uint16(stunMagicCookie>>16))
+					var c [4]byte
+					binary.BigEndian.PutUint32(c[:], stunMagicCookie)
+					relay := [4]byte{198, 51, 100, 7}
+					for i := 0; i < 4; i++ {
+						val[4+i] = relay[i] ^ c[i]
+					}
+					_, _ = pc.WriteTo(buildResp(stunMsgAllocateSuccess, txID, buildAttr(attrXORRelayedAddress, val)), addr)
+				} else {
+					body := buildAttr(attrErrorCode, append([]byte{0, 0, 4, 3}, []byte("Forbidden")...))
+					_, _ = pc.WriteTo(buildResp(stunMsgAllocateError, txID, body), addr)
+				}
+			}
+		}
+	}()
+
+	okRes := Check(context.Background(), Options{
+		URL:          "turn:" + pc.LocalAddr().String(),
+		Username:     wantUser,
+		Credential:   wantPass,
+		Timeout:      2 * time.Second,
+		AllowPrivate: true,
+	})
+	if okRes.Status != probe.StatusHealthy {
+		t.Fatalf("expected healthy for valid creds, got %s (%s): %+v", okRes.Status, okRes.Summary, okRes.Steps)
+	}
+	if okRes.RelayIP != "198.51.100.7:49152" {
+		t.Fatalf("expected relay IP 198.51.100.7:49152, got %q", okRes.RelayIP)
+	}
+
+	badRes := Check(context.Background(), Options{
+		URL:          "turn:" + pc.LocalAddr().String(),
+		Username:     wantUser,
+		Credential:   "wrong-password",
+		Timeout:      2 * time.Second,
+		AllowPrivate: true,
+	})
+	if badRes.Status != probe.StatusDown {
+		t.Fatalf("expected down for wrong password, got %s (%s): %+v", badRes.Status, badRes.Summary, badRes.Steps)
+	}
+	if badRes.RelayIP != "" {
+		t.Fatalf("expected empty relay IP on auth failure, got %q", badRes.RelayIP)
 	}
 }
