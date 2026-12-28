@@ -99,14 +99,15 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		res.Steps = append(res.Steps, *tlsStep)
 		res.TLSDays = tlsDays
 	}
-	if dl, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(dl)
+	deadline, hasDeadline := ctx.Deadline()
+	if hasDeadline {
+		_ = conn.SetDeadline(deadline)
 	}
 
 	// Step 3: STUN Binding Request
 	bindStart := time.Now()
 	req, txID := buildSTUNRequest(stunMsgBindingRequest, nil)
-	resp, err := roundTrip(conn, parsed.Transport == "udp", req)
+	resp, err := roundTrip(conn, parsed.Transport == "udp", req, deadline)
 	bindRTT := time.Since(bindStart).Milliseconds()
 	if err != nil {
 		res.Status = probe.StatusDown
@@ -139,7 +140,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 
 	// Step 4: TURN Allocate probe (for turn:/turns: endpoints)
 	if parsed.Scheme == "turn" || parsed.Scheme == "turns" {
-		step, relay := probeTURNAllocate(conn, parsed.Transport == "udp", opts.Username, opts.Credential)
+		step, relay := probeTURNAllocate(conn, parsed.Transport == "udp", opts.Username, opts.Credential, deadline)
 		if relay != "" {
 			res.RelayIP = relay
 		}
@@ -193,12 +194,12 @@ func dialTransport(ctx context.Context, parsed ParsedURL, dialAddr string, timeo
 	return conn, nil, nil, err
 }
 
-func probeTURNAllocate(conn net.Conn, isUDP bool, username, credential string) (probe.StepResult, string) {
+func probeTURNAllocate(conn net.Conn, isUDP bool, username, credential string, deadline time.Time) (probe.StepResult, string) {
 	allocStart := time.Now()
 	allocReq, allocTxID := buildSTUNRequest(stunMsgAllocateRequest, []stunAttr{
 		{typ: attrRequestedTransport, val: []byte{17, 0, 0, 0}},
 	})
-	allocResp, err := roundTrip(conn, isUDP, allocReq)
+	allocResp, err := roundTrip(conn, isUDP, allocReq, deadline)
 	allocRTT := time.Since(allocStart).Milliseconds()
 	if err != nil {
 		return probe.StepResult{Name: "TURN Allocate", Status: probe.StatusWarn, Message: err.Error(), RTTMs: allocRTT}, ""
@@ -236,7 +237,7 @@ func probeTURNAllocate(conn net.Conn, isUDP bool, username, credential string) (
 				}, ""
 			}
 			authReq, authTxID := buildAuthenticatedTURNAllocate(username, credential, realm, nonce)
-			authResp, err := roundTrip(conn, isUDP, authReq)
+			authResp, err := roundTrip(conn, isUDP, authReq, deadline)
 			totalRTT := time.Since(allocStart).Milliseconds()
 			if err != nil {
 				return probe.StepResult{Name: "TURN Allocate", Status: probe.StatusDown, Message: err.Error(), RTTMs: totalRTT}, ""

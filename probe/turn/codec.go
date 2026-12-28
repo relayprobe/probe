@@ -104,7 +104,7 @@ func ParseURL(raw string) (ParsedURL, error) {
 	if host == "" {
 		return ParsedURL{}, errors.New("host is missing from URL")
 	}
-	if strings.ContainsAny(host, " /\\") {
+	if strings.ContainsAny(host, "\r\n \t@<>/\\") {
 		return ParsedURL{}, fmt.Errorf("invalid host %q", host)
 	}
 
@@ -176,17 +176,27 @@ func buildAuthenticatedTURNAllocate(username, password, realm, nonce string) ([]
 	return append(signed, mi...), txID
 }
 
-func roundTrip(conn net.Conn, isUDP bool, req []byte) ([]byte, error) {
+func roundTrip(conn net.Conn, isUDP bool, req []byte, deadline time.Time) ([]byte, error) {
 	if isUDP {
-		// RFC 8489 lightweight retransmission: up to 3 attempts within conn deadline.
+		// RFC 8489 lightweight retransmission: up to 3 attempts within context/conn deadline.
 		buf := make([]byte, 1500)
 		var lastErr error
 		backoff := 400 * time.Millisecond
 		for attempt := 0; attempt < 3; attempt++ {
+			if !deadline.IsZero() && !time.Now().Before(deadline) {
+				if lastErr != nil {
+					return nil, lastErr
+				}
+				return nil, fmt.Errorf("i/o timeout")
+			}
 			if _, err := conn.Write(req); err != nil {
 				return nil, err
 			}
-			_ = conn.SetReadDeadline(time.Now().Add(backoff))
+			readDeadline := time.Now().Add(backoff)
+			if !deadline.IsZero() && readDeadline.After(deadline) {
+				readDeadline = deadline
+			}
+			_ = conn.SetReadDeadline(readDeadline)
 			n, err := conn.Read(buf)
 			if err == nil {
 				return buf[:n], nil

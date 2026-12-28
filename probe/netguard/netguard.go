@@ -59,7 +59,7 @@ func mustParsePrefixes(raw []string) []netip.Prefix {
 // IsBlockedAddr returns true if the IP is private, loopback, link-local,
 // multicast, unspecified, documentation, or metadata.
 func IsBlockedAddr(addr netip.Addr) bool {
-	addr = addr.Unmap()
+	addr = addr.WithZone("").Unmap()
 	if !addr.IsValid() || addr.IsLoopback() || addr.IsPrivate() ||
 		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
 		addr.IsMulticast() || addr.IsUnspecified() {
@@ -93,7 +93,7 @@ func ResolvePublicIP(ctx context.Context, host string, r Resolver, allowPrivate 
 
 	// Literal IP fast-path
 	if addr, err := netip.ParseAddr(host); err == nil {
-		addr = addr.Unmap()
+		addr = addr.WithZone("").Unmap()
 		if !allowPrivate && IsBlockedAddr(addr) {
 			return netip.Addr{}, fmt.Errorf("%w: %s", ErrBlockedIP, addr)
 		}
@@ -115,7 +115,7 @@ func ResolvePublicIP(ctx context.Context, host string, r Resolver, allowPrivate 
 	// Reject if any returned IP is blocked (prevents split-response rebinding tricks).
 	var firstValid netip.Addr
 	for _, a := range addrs {
-		a = a.Unmap()
+		a = a.WithZone("").Unmap()
 		if !allowPrivate && IsBlockedAddr(a) {
 			return netip.Addr{}, fmt.Errorf("%w: %s resolved to %s", ErrBlockedIP, host, a)
 		}
@@ -124,7 +124,7 @@ func ResolvePublicIP(ctx context.Context, host string, r Resolver, allowPrivate 
 		}
 	}
 	if !firstValid.IsValid() {
-		firstValid = addrs[0].Unmap()
+		firstValid = addrs[0].WithZone("").Unmap()
 	}
 	return firstValid, nil
 }

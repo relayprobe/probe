@@ -28,6 +28,7 @@ func TestIsBlockedAddr(t *testing.T) {
 		"224.0.0.1",
 		"::1",
 		"fe80::1",
+		"fe80::1%eth0",
 		"fc00::1",
 		"64:ff9b::127.0.0.1",
 		"64:ff9b:1::10.0.0.1",
@@ -92,5 +93,11 @@ func TestResolvePublicIP(t *testing.T) {
 	got, err = ResolvePublicIP(ctx, "stun.example.com", rDual, false)
 	if err != nil || got.String() != "1.1.1.1" {
 		t.Fatalf("expected 1.1.1.1, got %v err=%v", got, err)
+	}
+
+	// Strips IPv6 zone IDs on returned addresses
+	got, err = ResolvePublicIP(ctx, "2606:4700:4700::1111%eth0", nil, false)
+	if err != nil || got.Zone() != "" || got.String() != "2606:4700:4700::1111" {
+		t.Fatalf("expected zone-stripped 2606:4700:4700::1111, got %v err=%v", got, err)
 	}
 }
