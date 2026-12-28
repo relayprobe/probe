@@ -1,0 +1,124 @@
+package netguard
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"strings"
+)
+
+var (
+	// ErrBlockedIP is returned when a resolved address belongs to a private,
+	// loopback, link-local, multicast, or cloud-metadata range.
+	ErrBlockedIP = errors.New("target IP address is not allowed (private or reserved range)")
+	// ErrEmptyHost is returned when no host is provided.
+	ErrEmptyHost = errors.New("host is required")
+)
+
+var blockedPrefixes = mustParsePrefixes([]string{
+	"0.0.0.0/8",       // "this" network
+	"10.0.0.0/8",      // RFC1918
+	"100.64.0.0/10",   // CGNAT
+	"127.0.0.0/8",     // Loopback
+	"169.254.0.0/16",  // Link-local & cloud metadata (169.254.169.254)
+	"172.16.0.0/12",   // RFC1918
+	"192.0.0.0/24",    // IETF protocol assignments
+	"192.0.2.0/24",    // TEST-NET-1
+	"192.168.0.0/16",  // RFC1918
+	"198.18.0.0/15",   // Benchmarking
+	"198.51.100.0/24", // TEST-NET-2
+	"203.0.113.0/24",  // TEST-NET-3
+	"224.0.0.0/4",     // Multicast
+	"240.0.0.0/4",     // Reserved
+	"255.255.255.255/32",
+	"::/128",
+	"::1/128",       // IPv6 loopback
+	"fc00::/7",      // Unique local
+	"fe80::/10",     // Link-local
+	"ff00::/8",      // Multicast
+	"2001:db8::/32", // Documentation
+	"100::/64",      // Discard
+})
+
+func mustParsePrefixes(raw []string) []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(raw))
+	for _, s := range raw {
+		out = append(out, netip.MustParsePrefix(s))
+	}
+	return out
+}
+
+// IsBlockedAddr returns true if the IP is private, loopback, link-local,
+// multicast, unspecified, documentation, or metadata.
+func IsBlockedAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.IsValid() || addr.IsLoopback() || addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() || addr.IsUnspecified() {
+		return true
+	}
+	for _, p := range blockedPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// Resolver allows tests to inject deterministic DNS results.
+type Resolver interface {
+	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
+}
+
+// ResolvePublicIP resolves host and returns the first globally routable IP.
+// Callers MUST dial the returned IP directly (not the hostname) to prevent DNS
+// rebinding between validation and connection.
+func ResolvePublicIP(ctx context.Context, host string, r Resolver, allowPrivate bool) (netip.Addr, error) {
+	host = strings.TrimSpace(strings.Trim(host, "[]"))
+	if host == "" {
+		return netip.Addr{}, ErrEmptyHost
+	}
+	lower := strings.ToLower(host)
+	if !allowPrivate && (lower == "localhost" || strings.HasSuffix(lower, ".localhost") || strings.HasSuffix(lower, ".internal")) {
+		return netip.Addr{}, fmt.Errorf("%w: %s", ErrBlockedIP, host)
+	}
+
+	// Literal IP fast-path
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		if !allowPrivate && IsBlockedAddr(addr) {
+			return netip.Addr{}, fmt.Errorf("%w: %s", ErrBlockedIP, addr)
+		}
+		return addr, nil
+	}
+
+	if r == nil {
+		r = net.DefaultResolver
+	}
+
+	addrs, err := r.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("dns lookup failed for %s: %w", host, err)
+	}
+	if len(addrs) == 0 {
+		return netip.Addr{}, fmt.Errorf("dns lookup returned no addresses for %s", host)
+	}
+
+	// Reject if any returned IP is blocked (prevents split-response rebinding tricks).
+	var firstValid netip.Addr
+	for _, a := range addrs {
+		a = a.Unmap()
+		if !allowPrivate && IsBlockedAddr(a) {
+			return netip.Addr{}, fmt.Errorf("%w: %s resolved to %s", ErrBlockedIP, host, a)
+		}
+		if !firstValid.IsValid() && a.Is4() {
+			firstValid = a
+		}
+	}
+	if !firstValid.IsValid() {
+		firstValid = addrs[0].Unmap()
+	}
+	return firstValid, nil
+}
