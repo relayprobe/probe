@@ -4,9 +4,10 @@ COPY go.mod go.sum* ./
 RUN go mod download
 COPY . .
 ENV CGO_ENABLED=0
-RUN go build -trimpath -ldflags="-s -w" -o /out/tempophone-probe ./cmd/tempophone-probe
+ARG VERSION=""
+RUN go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/relayprobe ./cmd/relayprobe
 
 FROM alpine:3.24
 RUN apk add --no-cache ca-certificates
-COPY --from=builder /out/tempophone-probe /usr/local/bin/tempophone-probe
-ENTRYPOINT ["tempophone-probe"]
+COPY --from=builder /out/relayprobe /usr/local/bin/relayprobe
+ENTRYPOINT ["relayprobe"]

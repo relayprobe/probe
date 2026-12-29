@@ -20,5 +20,5 @@ jobs:
         with:
           version: latest
       - run: go test -race ./...
-      - run: CGO_ENABLED=0 go build -trimpath -o bin/tempophone-probe ./cmd/tempophone-probe
-      - run: docker build -t tempophone-probe:ci .
+      - run: CGO_ENABLED=0 go build -trimpath -o bin/relayprobe ./cmd/relayprobe
+      - run: docker build -t relayprobe:ci .

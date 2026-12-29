@@ -1,6 +1,6 @@
-# Contributing to tempophone-probe
+# Contributing to relayprobe
 
-Thanks for helping improve `tempophone-probe`!
+Thanks for helping improve `relayprobe`!
 
 ## Development Setup
 
@@ -14,7 +14,7 @@ Requirements:
 ```bash
 just test   # go test -race ./...
 just lint   # golangci-lint run ./...
-just build  # build static binary to bin/tempophone-probe
+just build  # build static binary to bin/relayprobe
 ```
 
 ## Guidelines

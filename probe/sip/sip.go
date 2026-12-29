@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tempophone/probe/probe"
-	"github.com/tempophone/probe/probe/netguard"
+	"github.com/relayprobe/probe/probe"
+	"github.com/relayprobe/probe/probe/netguard"
 )
 
 // Options configures a lightweight RFC 3261 SIP OPTIONS probe.
@@ -97,7 +97,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		Region:     opts.Region,
 		ProbeIP:    opts.ProbeIP,
 		CheckedAt:  start.UTC(),
-		CLICommand: fmt.Sprintf("tempophone check sip %s --transport %s", target, transport),
+		CLICommand: fmt.Sprintf("relayprobe sip %s --transport %s", target, transport),
 	}
 
 	dnsStart := time.Now()
@@ -230,18 +230,18 @@ func randomHex(n int) string {
 
 func buildOptionsRequest(host string, port int, transport string) string {
 	branch := "z9hG4bK-" + randomHex(8)
-	callID := randomHex(12) + "@tempophone.com"
+	callID := randomHex(12) + "@probe.relayprobe.net"
 	tag := randomHex(6)
 	tr := strings.ToUpper(transport)
 	return fmt.Sprintf(
 		"OPTIONS sip:%s:%d SIP/2.0\r\n"+
-			"Via: SIP/2.0/%s probe.tempophone.com:5060;branch=%s;rport\r\n"+
+			"Via: SIP/2.0/%s probe.relayprobe.net:5060;branch=%s;rport\r\n"+
 			"Max-Forwards: 70\r\n"+
 			"To: <sip:%s>\r\n"+
-			"From: <sip:probe@tempophone.com>;tag=%s\r\n"+
+			"From: <sip:probe@probe.relayprobe.net>;tag=%s\r\n"+
 			"Call-ID: %s\r\n"+
 			"CSeq: 1 OPTIONS\r\n"+
-			"User-Agent: Tempophone-Probe/0.1\r\n"+
+			"User-Agent: RelayProbe/0.3 (+https://relayprobe.com/probes)\r\n"+
 			"Accept: application/sdp\r\n"+
 			"Content-Length: 0\r\n\r\n",
 		host, port, tr, branch, host, tag, callID,

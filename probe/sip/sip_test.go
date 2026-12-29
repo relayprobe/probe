@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tempophone/probe/probe"
+	"github.com/relayprobe/probe/probe"
 )
 
 func TestParseStatusCode(t *testing.T) {
