@@ -1,5 +1,5 @@
 name: Feature request
-description: Suggest an improvement to tempophone-probe
+description: Suggest an improvement to relayprobe
 labels: ["enhancement"]
 body:
   - type: textarea

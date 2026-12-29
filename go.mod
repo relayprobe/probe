@@ -1,4 +1,4 @@
-module github.com/tempophone/probe
+module github.com/relayprobe/probe
 
 go 1.25.0
 

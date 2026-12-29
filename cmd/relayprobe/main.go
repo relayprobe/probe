@@ -5,16 +5,29 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"time"
 
 	"github.com/alecthomas/kong"
 
-	"github.com/tempophone/probe/probe"
-	"github.com/tempophone/probe/probe/sip"
-	"github.com/tempophone/probe/probe/turn"
+	"github.com/relayprobe/probe/probe"
+	"github.com/relayprobe/probe/probe/sip"
+	"github.com/relayprobe/probe/probe/turn"
 )
 
-var version = "0.1.0"
+// version may be set at build time with -ldflags "-X main.version=v1.2.3".
+// Otherwise it is taken from the module version embedded by `go install ...@vX.Y.Z`.
+var version = ""
+
+func resolveVersion() string {
+	if version != "" {
+		return version
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		return bi.Main.Version
+	}
+	return "dev"
+}
 
 // CLI exposes synthetic STUN/TURN and SIP probes for local dev and CI.
 type CLI struct {
@@ -66,7 +79,7 @@ func (c *SipCmd) Run() error {
 type VersionCmd struct{}
 
 func (c *VersionCmd) Run() error {
-	fmt.Printf("tempophone-probe %s\n", version)
+	fmt.Printf("relayprobe %s\n", resolveVersion())
 	return nil
 }
 
@@ -92,7 +105,7 @@ func printResult(res probe.CheckResult, jsonOut bool) error {
 func main() {
 	var cli CLI
 	kctx := kong.Parse(&cli,
-		kong.Name("tempophone-probe"),
+		kong.Name("relayprobe"),
 		kong.Description("Fast, zero-bloat STUN/TURN & SIP synthetic probe CLI."),
 		kong.UsageOnError(),
 	)

@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tempophone/probe/probe"
-	"github.com/tempophone/probe/probe/netguard"
+	"github.com/relayprobe/probe/probe"
+	"github.com/relayprobe/probe/probe/netguard"
 )
 
 // Options configures a STUN/TURN diagnostic run.
@@ -59,7 +59,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 	if (parsed.Scheme == "turn" || parsed.Scheme == "stun") && parsed.Transport != "udp" {
 		res.Target += "?transport=" + parsed.Transport
 	}
-	res.CLICommand = fmt.Sprintf("tempophone-probe turn %s:%s:%d?transport=%s", parsed.Scheme, parsed.Host, parsed.Port, parsed.Transport)
+	res.CLICommand = fmt.Sprintf("relayprobe turn %s:%s:%d?transport=%s", parsed.Scheme, parsed.Host, parsed.Port, parsed.Transport)
 
 	// Step 1: DNS + SSRF guard
 	dnsStart := time.Now()

@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a reproducible bug in tempophone-probe CLI or library
+description: Report a reproducible bug in relayprobe CLI or library
 labels: ["bug"]
 body:
   - type: textarea
@@ -14,7 +14,7 @@ body:
     attributes:
       label: Steps to reproduce
       placeholder: |
-        tempophone-probe turn turns:example.com:5349 --json
+        relayprobe turn turns:example.com:5349 --json
     validations:
       required: true
   - type: input

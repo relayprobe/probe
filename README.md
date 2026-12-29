@@ -1,4 +1,4 @@
-# tempophone-probe
+# relayprobe
 
 Fast, zero-bloat synthetic probe CLI and Go library for **STUN/TURN** and **SIP** endpoints.
 
@@ -9,28 +9,28 @@ Fast, zero-bloat synthetic probe CLI and Go library for **STUN/TURN** and **SIP*
 ## Install
 
 ```bash
-go install github.com/tempophone/probe/cmd/tempophone-probe@latest
+go install github.com/relayprobe/probe/cmd/relayprobe@latest
 ```
 
 ## Usage
 
 ```bash
 # STUN / TURN check
-tempophone-probe turn stun:stun.l.google.com:19302
-tempophone-probe turn turns:turn.example.com:5349 --json
+relayprobe turn stun:stun.l.google.com:19302
+relayprobe turn turns:turn.example.com:5349 --json
 
 # SIP OPTIONS + TLS check
-tempophone-probe sip sip.example.com:5061 --transport tls
+relayprobe sip sip.example.com:5061 --transport tls
 ```
 
 ## Hosted Multi-Region Cloud
 
 Need 1-minute checks from multiple regions, Slack/Discord/PagerDuty alerts, live SSE dashboard, and 90-day latency history?  
-Check out **[tempophone.com](https://tempophone.com)**.
+Check out **[relayprobe.com](https://relayprobe.com)**.
 
 ## Development
 
 ```bash
 go test -race ./...
-go build -o bin/tempophone-probe ./cmd/tempophone-probe
+go build -o bin/relayprobe ./cmd/relayprobe
 ```

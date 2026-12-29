@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tempophone/probe/probe"
+	"github.com/relayprobe/probe/probe"
 )
 
 func TestParseURL(t *testing.T) {
@@ -183,7 +183,7 @@ func TestAuthenticatedTURNAllocate(t *testing.T) {
 	const (
 		wantUser  = "alice"
 		wantPass  = "secret"
-		wantRealm = "tempophone.test"
+		wantRealm = "relayprobe.test"
 		wantNonce = "nonce123"
 	)
 
