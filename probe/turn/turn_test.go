@@ -150,10 +150,8 @@ func TestAuthenticatedTURNAllocate(t *testing.T) {
 		mac.Write(pkt[:len(pkt)-24])
 		return bytes.Equal(mac.Sum(nil), pkt[len(pkt)-20:])
 	}
-	relayed := netip.MustParseAddrPort("198.51.100.7:49152")
-
 	s := newFakeUDPServer(t)
-	s.handle(stunMsgBindingRequest, bindingOK(netip.MustParseAddrPort("203.0.113.42:54321")))
+	f := newFakeRelay(t, s, "127.0.0.1:0")
 	s.handle(stunMsgAllocateRequest, func(r fakeRequest) []fakeReply {
 		if _, ok := r.Attrs[attrMessageIntegrity]; !ok {
 			return allocErrorFor(r, 401, "Unauthorized",
@@ -161,11 +159,16 @@ func TestAuthenticatedTURNAllocate(t *testing.T) {
 		}
 		if string(r.Attrs[attrUsername]) == wantUser && string(r.Attrs[attrRealm]) == wantRealm &&
 			string(r.Attrs[attrNonce]) == wantNonce && verifyMI(r.Raw) {
-			return []fakeReply{{Data: stunMsg(stunMsgAllocateSuccess, r.TxID, xorAddrAttr(attrXORRelayedAddress, relayed, r.TxID))}}
+			return f.allocated(r)
 		}
 		return allocErrorFor(r, 403, "Forbidden")
 	})
-	s.handle(stunMsgRefreshRequest, refreshOK)
+	s.handle(stunMsgCreatePermRequest, func(r fakeRequest) []fakeReply {
+		if !verifyMI(r.Raw) {
+			return []fakeReply{{Data: stunMsg(stunMsgCreatePermError, r.TxID, errorCodeAttr(401, "Unauthorized"))}}
+		}
+		return f.permit(r)
+	})
 
 	okRes := Check(context.Background(), Options{
 		URL:          "turn:" + s.addr(),
@@ -177,11 +180,11 @@ func TestAuthenticatedTURNAllocate(t *testing.T) {
 	if okRes.Status != probe.StatusHealthy {
 		t.Fatalf("expected healthy for valid creds, got %s (%s): %+v", okRes.Status, okRes.Summary, okRes.Steps)
 	}
-	if okRes.Coverage != probe.CoverageAllocation {
-		t.Errorf("authed allocate: coverage = %q, want allocation", okRes.Coverage)
+	if okRes.Coverage != probe.CoverageRelay || okRes.RelayRTTMs == nil {
+		t.Errorf("authed allocate + relay loop: coverage = %q, rtt %v; want relay", okRes.Coverage, okRes.RelayRTTMs)
 	}
-	if okRes.RelayIP != relayed.String() {
-		t.Fatalf("expected relay IP %s, got %q", relayed, okRes.RelayIP)
+	if okRes.RelayIP != f.relayed().String() {
+		t.Fatalf("expected relay IP %s, got %q", f.relayed(), okRes.RelayIP)
 	}
 	refs := s.requests(stunMsgRefreshRequest)
 	if len(refs) != 1 || !verifyMI(refs[0].Raw) {

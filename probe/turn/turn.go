@@ -24,6 +24,10 @@ type Options struct {
 	AllowPrivate bool
 	Region       string
 	ProbeIP      string
+	// TrustPeerNetwork declares that the probe host has unrestricted UDP
+	// (public IP or 1:1 NAT, no egress filtering): a relay round-trip that
+	// fails is then the relay's fault (down), not inconclusive.
+	TrustPeerNetwork bool
 }
 
 // Check runs a live STUN Binding check and, for turn:/turns: URLs, a lightweight
@@ -141,11 +145,16 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 	// Step 4: TURN Allocate (for turn:/turns: endpoints), then release.
 	var redirect string
 	if parsed.Scheme == "turn" || parsed.Scheme == "turns" {
-		steps, cov, relay, note := runAllocation(ctx, tx, addr, parsed, opts)
-		res.Steps = append(res.Steps, steps...)
-		res.Coverage = cov
-		res.RelayIP = relay
-		redirect = note
+		var mapped netip.Addr
+		if ap, err := netip.ParseAddrPort(res.MappedIP); err == nil {
+			mapped = ap.Addr()
+		}
+		out := runAllocation(ctx, tx, addr, mapped, parsed, opts)
+		res.Steps = append(res.Steps, out.steps...)
+		res.Coverage = out.cov
+		res.RelayIP = out.relayIP
+		res.RelayRTTMs = out.relayRTT
+		redirect = out.note
 	} else {
 		res.Coverage = probe.CoverageFull
 	}
@@ -205,41 +214,66 @@ func dialTransport(ctx context.Context, parsed ParsedURL, dialAddr string, timeo
 	return conn, nil, nil, err
 }
 
+// allocationOutcome is what runAllocation adds to a check result.
+type allocationOutcome struct {
+	steps    []probe.StepResult
+	cov      probe.Coverage
+	relayIP  string
+	relayRTT *int64 // set when the relay round-trip looped
+	note     string // "redirected to X" when a redirect was followed
+}
+
 // runAllocation runs allocate on tx, follows one 300 Try Alternate on a new
-// connection, and releases any allocation obtained. note is "redirected to X"
-// when a redirect was followed.
-func runAllocation(ctx context.Context, tx *txn, target netip.Addr, parsed ParsedURL, opts Options) (steps []probe.StepResult, cov probe.Coverage, relayIP, note string) {
+// connection, runs the relay round-trip when credentials were given, and
+// releases any allocation obtained. target is the check's resolved IP and
+// mapped the probe's mapped IP from the Binding (invalid if unknown).
+func runAllocation(ctx context.Context, tx *txn, target, mapped netip.Addr, parsed ParsedURL, opts Options) allocationOutcome {
+	var out allocationOutcome
 	var c *creds
 	if opts.Username != "" || opts.Credential != "" {
 		c = &creds{username: opts.Username, password: opts.Credential}
 	}
+	server := netip.AddrPortFrom(target, uint16(parsed.Port))
 	alloc, step, cov, alt := allocate(tx, addrFamily(target), c)
-	steps = append(steps, step)
+	out.steps = append(out.steps, step)
 	if alt != nil {
-		note = "redirected to " + alt.String()
+		out.note = "redirected to " + alt.String()
 		altTx, altSteps := dialAlternate(ctx, parsed, target, *alt, opts)
-		steps = append(steps, altSteps...)
+		out.steps = append(out.steps, altSteps...)
 		if altTx == nil {
-			return steps, probe.CoverageReachability, "", note
+			out.cov = probe.CoverageReachability
+			return out
 		}
 		defer altTx.conn.Close()
 		tx = altTx
+		server = netip.AddrPortFrom(alt.Addr().WithZone("").Unmap(), alt.Port())
 		var again *netip.AddrPort
 		alloc, step, cov, again = allocate(tx, addrFamily(alt.Addr()), c)
 		if again != nil {
 			step.Status = probe.StatusDown
 			step.Message = fmt.Sprintf("alternate server redirected again (to %s); only one redirect is followed", again)
 		}
-		steps = append(steps, step)
+		out.steps = append(out.steps, step)
 	}
-	// TODO(v0.4.0 Task 4): run the relay round-trip on alloc before releasing.
-	if alloc != nil {
-		if alloc.relayed.IsValid() {
-			relayIP = alloc.relayed.String()
+	out.cov = cov
+	if alloc == nil {
+		return out
+	}
+	if alloc.relayed.IsValid() {
+		out.relayIP = alloc.relayed.String()
+	}
+	// R7: with credentials, the relay test runs on whatever allocation was
+	// obtained — an open relay's unauthenticated one included.
+	if c != nil && alloc.relayed.IsValid() && step.Status != probe.StatusDown {
+		if parsed.Transport != "udp" {
+			server = netip.AddrPortFrom(server.Addr(), uint16(peerBindingStreamPort))
 		}
-		steps = append(steps, release(tx, alloc))
+		var relaySteps []probe.StepResult
+		relaySteps, out.cov, out.relayRTT, _ = relayRoundTrip(ctx, tx, alloc, target, server, mapped, opts)
+		out.steps = append(out.steps, relaySteps...)
 	}
-	return steps, cov, relayIP, note
+	out.steps = append(out.steps, release(tx, alloc))
+	return out
 }
 
 // addrFamily is the REQUESTED-ADDRESS-FAMILY value for a.

@@ -36,6 +36,7 @@ type allocation struct {
 //
 // The first request is unauthenticated. A 401 challenge with credentials is
 // answered by one authenticated request (retried once on 438 Stale Nonce).
+// A 440 for the IPv6 family is retried once without it (IPv4 relay).
 // A non-nil alloc means the server holds an allocation: the caller must
 // release it, even when step is down (malformed success). A non-nil alt
 // means 300 Try Alternate: the caller may follow it on a new connection.
@@ -55,20 +56,42 @@ func allocate(t *txn, family byte, c *creds) (alloc *allocation, step probe.Step
 		attrs = append(attrs, stunAttr{typ: attrRequestedAddressFamily, val: []byte{0x02, 0, 0, 0}})
 	}
 
-	msgType, resp, txID, err := doAllocate(t, attrs, nil)
-	if err != nil {
-		return nil, mk(notAnswering(err, password)), reach, nil
-	}
-	if msgType == stunMsgAllocateSuccess {
-		a, ok := newAllocation(resp, txID, nil)
-		if !ok {
-			return a, mk(probe.StatusDown, "MALFORMED", "malformed Allocate success (no XOR-RELAYED-ADDRESS)"), reach, nil
+	// RFC 8656 §7.2: 440 for an IPv6 REQUESTED-ADDRESS-FAMILY → one retry
+	// without the attribute (an IPv4 relay is still a relay to test).
+	ipv4Fallback := func(code int) bool {
+		if code != 440 || family != 0x02 {
+			return false
 		}
-		return a, mk(probe.StatusWarn, "OK", fmt.Sprintf("relay accepts unauthenticated allocations — open relay (%s)", a.relayed)), probe.CoverageAllocation, nil
+		family, attrs = 0x01, attrs[:1]
+		return true
 	}
 
-	code, reason := parseErrorCode(resp[attrErrorCode])
-	reason = serverText(reason, password)
+	var (
+		msgType uint16
+		resp    map[uint16][]byte
+		txID    [12]byte
+		err     error
+		code    int
+		reason  string
+	)
+	for {
+		msgType, resp, txID, err = doAllocate(t, attrs, nil)
+		if err != nil {
+			return nil, mk(notAnswering(err, password)), reach, nil
+		}
+		if msgType == stunMsgAllocateSuccess {
+			a, ok := newAllocation(resp, txID, nil)
+			if !ok {
+				return a, mk(probe.StatusDown, "MALFORMED", "malformed Allocate success (no XOR-RELAYED-ADDRESS)"), reach, nil
+			}
+			return a, mk(probe.StatusWarn, "OK", fmt.Sprintf("relay accepts unauthenticated allocations — open relay (%s)", a.relayed)), probe.CoverageAllocation, nil
+		}
+		code, reason = parseErrorCode(resp[attrErrorCode])
+		reason = serverText(reason, password)
+		if !ipv4Fallback(code) {
+			break
+		}
+	}
 	if code != 401 {
 		st, code, msg, alt := gradeAllocateError(code, reason, resp)
 		return nil, mk(st, code, msg), reach, alt
@@ -82,7 +105,8 @@ func allocate(t *txn, family byte, c *creds) (alloc *allocation, step probe.Step
 	}
 
 	ac := &creds{username: c.username, password: c.password, realm: realm, nonce: nonce}
-	for attempt := 0; ; attempt++ {
+	staleRetried := false
+	for {
 		msgType, resp, txID, err = doAllocate(t, attrs, ac)
 		if err != nil {
 			return nil, mk(notAnswering(err, password)), reach, nil
@@ -96,8 +120,12 @@ func allocate(t *txn, family byte, c *creds) (alloc *allocation, step probe.Step
 		}
 		code, reason = parseErrorCode(resp[attrErrorCode])
 		reason = serverText(reason, password)
-		if code == 438 && attempt == 0 {
+		if code == 438 && !staleRetried {
+			staleRetried = true
 			refreshChallenge(ac, resp)
+			continue
+		}
+		if ipv4Fallback(code) {
 			continue
 		}
 		if code == 401 || code == 441 {

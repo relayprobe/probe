@@ -11,8 +11,12 @@ import (
 )
 
 func render(res probe.CheckResult) string {
+	return renderWith(res, false)
+}
+
+func renderWith(res probe.CheckResult, credentialsGiven bool) string {
 	var b bytes.Buffer
-	renderHuman(&b, res)
+	renderHuman(&b, res, credentialsGiven)
 	return b.String()
 }
 
@@ -25,6 +29,23 @@ func TestRenderHuman(t *testing.T) {
 	out = render(probe.CheckResult{Kind: "turn", Status: probe.StatusHealthy, Coverage: probe.CoverageReachability})
 	if !strings.Contains(out, "reachability only — add --username/--credential to test the relay") {
 		t.Errorf("missing reachability hint:\n%s", out)
+	}
+
+	const hint = "add --username/--credential"
+	out = render(probe.CheckResult{Kind: "turn", Status: probe.StatusWarn, Coverage: probe.CoverageReachability})
+	if !strings.Contains(out, hint) {
+		t.Errorf("warn without credentials should show the hint:\n%s", out)
+	}
+	out = render(probe.CheckResult{Kind: "turn", Status: probe.StatusDown, Coverage: probe.CoverageReachability})
+	if strings.Contains(out, hint) {
+		t.Errorf("down result must not suggest credentials:\n%s", out)
+	}
+	out = renderWith(probe.CheckResult{Kind: "turn", Status: probe.StatusHealthy, Coverage: probe.CoverageReachability}, true)
+	if strings.Contains(out, hint) {
+		t.Errorf("credentials were supplied; hint must not show:\n%s", out)
+	}
+	if !strings.Contains(out, "coverage: reachability") {
+		t.Errorf("missing plain coverage line:\n%s", out)
 	}
 
 	out = render(probe.CheckResult{Kind: "sip", Status: probe.StatusHealthy, Coverage: probe.CoverageReachability})
@@ -61,6 +82,26 @@ func TestDefaultTimeout(t *testing.T) {
 		if !found {
 			t.Errorf("command %s not found", name)
 		}
+	}
+}
+
+func TestTrustNetworkFlag(t *testing.T) {
+	var cli CLI
+	k, err := kong.New(&cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.Parse([]string{"turn", "turn:example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if cli.Turn.TrustNetwork {
+		t.Error("--trust-network must default to false")
+	}
+	if _, err := k.Parse([]string{"turn", "--trust-network", "turn:example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if !cli.Turn.TrustNetwork || !cli.Turn.options().TrustPeerNetwork {
+		t.Error("--trust-network not mapped to Options.TrustPeerNetwork")
 	}
 }
 

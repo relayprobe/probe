@@ -362,6 +362,56 @@ func TestAllocateRequestedFamily(t *testing.T) {
 	}
 }
 
+func TestAllocateIPv6FamilyFallback(t *testing.T) {
+	// 440 for an IPv6 REQUESTED-ADDRESS-FAMILY → one retry without it (IPv4).
+	v6Rejecting := func(r fakeRequest) []fakeReply {
+		if _, v6 := r.Attrs[attrRequestedAddressFamily]; v6 {
+			return allocErrorFor(r, 440, "Address Family not Supported")
+		}
+		return allocSuccessFor(r)
+	}
+	cases := map[string]struct {
+		c       *creds
+		handler fakeHandler
+		reqs    int
+	}{
+		"unauthenticated":      {nil, v6Rejecting, 2},
+		"after auth challenge": {testCreds(), authFlow(func(r fakeRequest, _ int) []fakeReply { return v6Rejecting(r) }), 3},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			s := newFakeUDPServer(t)
+			s.handle(stunMsgAllocateRequest, tc.handler)
+			a, step, cov, _ := allocate(newTxn(t, s, time.Second), 0x02, tc.c)
+			if a == nil || a.relayed != testRelayed || cov != probe.CoverageAllocation || step.Status == probe.StatusDown {
+				t.Fatalf("got alloc %+v step %+v cov %s", a, step, cov)
+			}
+			reqs := s.requests(stunMsgAllocateRequest)
+			if len(reqs) != tc.reqs {
+				t.Fatalf("Allocate requests = %d, want %d", len(reqs), tc.reqs)
+			}
+			if _, v6 := reqs[len(reqs)-1].Attrs[attrRequestedAddressFamily]; v6 {
+				t.Error("retry still carries REQUESTED-ADDRESS-FAMILY")
+			}
+		})
+	}
+
+	// 440 for IPv4 (no attribute) is not retried: down.
+	s := newFakeUDPServer(t)
+	s.handle(stunMsgAllocateRequest, func(r fakeRequest) []fakeReply { return allocErrorFor(r, 440, "Address Family not Supported") })
+	_, step, _, _ := allocate(newTxn(t, s, time.Second), 0x01, nil)
+	if step.Status != probe.StatusDown || len(s.requests(stunMsgAllocateRequest)) != 1 {
+		t.Errorf("IPv4 440: step %+v, requests %d", step, len(s.requests(stunMsgAllocateRequest)))
+	}
+	// A second 440 after the fallback is not retried again.
+	s = newFakeUDPServer(t)
+	s.handle(stunMsgAllocateRequest, func(r fakeRequest) []fakeReply { return allocErrorFor(r, 440, "Address Family not Supported") })
+	_, step, _, _ = allocate(newTxn(t, s, time.Second), 0x02, nil)
+	if step.Status != probe.StatusDown || len(s.requests(stunMsgAllocateRequest)) != 2 {
+		t.Errorf("440 twice: step %+v, requests %d", step, len(s.requests(stunMsgAllocateRequest)))
+	}
+}
+
 func TestAllocateTryAlternate(t *testing.T) {
 	want := netip.MustParseAddrPort("192.0.2.10:3479")
 	for _, withCreds := range []bool{false, true} {

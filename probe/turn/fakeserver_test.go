@@ -41,6 +41,7 @@ type fakeRequest struct {
 	N       int // 1-based count of messages of this type received so far
 	At      time.Time
 	From    net.Addr
+	Write   func([]byte) // writes to the sender (stays valid after the handler returns)
 }
 
 // fakeReply is one write back to the client, after an optional delay.
@@ -56,7 +57,13 @@ type fakeHandler func(r fakeRequest) []fakeReply
 
 func newFakeUDPServer(t *testing.T) *fakeServer {
 	t.Helper()
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	return newFakeUDPServerAt(t, "127.0.0.1:0")
+}
+
+// newFakeUDPServerAt is newFakeUDPServer listening on addr (e.g. "[::1]:0").
+func newFakeUDPServerAt(t *testing.T, addr string) *fakeServer {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +161,7 @@ func (s *fakeServer) dispatch(pkt []byte, from net.Addr, write func([]byte)) {
 		return
 	}
 	raw := append([]byte(nil), pkt...)
-	r := fakeRequest{MsgType: binary.BigEndian.Uint16(raw[0:2]), Raw: raw, At: time.Now(), From: from}
+	r := fakeRequest{MsgType: binary.BigEndian.Uint16(raw[0:2]), Raw: raw, At: time.Now(), From: from, Write: write}
 	copy(r.TxID[:], raw[8:20])
 	_, r.Attrs, _ = parseSTUNMessage(raw, r.TxID)
 

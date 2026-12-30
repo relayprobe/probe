@@ -44,18 +44,24 @@ type TurnCmd struct {
 	Timeout      time.Duration `default:"10s" help:"Probe timeout."`
 	JSON         bool          `help:"Emit machine-readable JSON output."`
 	AllowPrivate bool          `default:"true" negatable:"" help:"Allow private/loopback targets."`
+	TrustNetwork bool          `help:"This host has unrestricted UDP (public IP or 1:1 NAT): report a failed relay round-trip as down, not inconclusive."`
+}
+
+func (c *TurnCmd) options() turn.Options {
+	return turn.Options{
+		URL:              c.URL,
+		Username:         c.Username,
+		Credential:       c.Credential,
+		Timeout:          c.Timeout,
+		AllowPrivate:     c.AllowPrivate,
+		TrustPeerNetwork: c.TrustNetwork,
+		Region:           "cli-local",
+	}
 }
 
 func (c *TurnCmd) Run() error {
-	res := turn.Check(context.Background(), turn.Options{
-		URL:          c.URL,
-		Username:     c.Username,
-		Credential:   c.Credential,
-		Timeout:      c.Timeout,
-		AllowPrivate: c.AllowPrivate,
-		Region:       "cli-local",
-	})
-	return printResult(res, c.JSON)
+	res := turn.Check(context.Background(), c.options())
+	return printResult(res, c.JSON, c.Username != "" || c.Credential != "")
 }
 
 type SipCmd struct {
@@ -74,7 +80,7 @@ func (c *SipCmd) Run() error {
 		AllowPrivate: c.AllowPrivate,
 		Region:       "cli-local",
 	})
-	return printResult(res, c.JSON)
+	return printResult(res, c.JSON, false)
 }
 
 type VersionCmd struct{}
@@ -84,7 +90,7 @@ func (c *VersionCmd) Run() error {
 	return nil
 }
 
-func printResult(res probe.CheckResult, jsonOut bool) error {
+func printResult(res probe.CheckResult, jsonOut, credentialsGiven bool) error {
 	if jsonOut {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
@@ -92,7 +98,7 @@ func printResult(res probe.CheckResult, jsonOut bool) error {
 			return err
 		}
 	} else {
-		renderHuman(os.Stdout, res)
+		renderHuman(os.Stdout, res, credentialsGiven)
 	}
 	if res.Status == probe.StatusDown {
 		os.Exit(1)
@@ -100,7 +106,9 @@ func printResult(res probe.CheckResult, jsonOut bool) error {
 	return nil
 }
 
-func renderHuman(w io.Writer, res probe.CheckResult) {
+// renderHuman prints res for a terminal. credentialsGiven is whether the user
+// passed --username/--credential (decides the "add credentials" hint).
+func renderHuman(w io.Writer, res probe.CheckResult, credentialsGiven bool) {
 	// Results can carry server-supplied text: strip terminal control characters.
 	c := func(s string) string { return probe.CleanText(s, 0) }
 	_, _ = fmt.Fprintf(w, "[%s] %s (%s) — %s (%d ms)\n", res.Status, c(res.Target), c(res.Transport), c(res.Summary), res.DurationMs)
@@ -119,7 +127,7 @@ func renderHuman(w io.Writer, res probe.CheckResult) {
 		_, _ = fmt.Fprintln(w, "coverage:", line)
 		return
 	case probe.CoverageReachability:
-		if res.Kind == "turn" {
+		if res.Kind == "turn" && res.Status != probe.StatusDown && !credentialsGiven {
 			_, _ = fmt.Fprintln(w, "coverage: reachability only — add --username/--credential to test the relay")
 			return
 		}
