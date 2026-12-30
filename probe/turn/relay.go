@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -21,8 +22,9 @@ const (
 	// relayReleaseReserve is kept free at the end of the check budget so the
 	// allocation can still be released after a relay test that runs long.
 	relayReleaseReserve = 500 * time.Millisecond
-	// peerBindingWait caps B's Binding: a TCP/TLS-only target that is silent
-	// on UDP must not eat the round-trip's time (sends at 0 and 500 ms).
+	// peerBindingWait caps B's Binding (and so does a third of the time left):
+	// a TCP/TLS-only target that is silent on UDP must not eat the round-trip's
+	// time (sends at 0 and 500 ms).
 	peerBindingWait = time.Second
 	relayAttempts   = 3
 	relayTokenLen   = 16
@@ -51,6 +53,11 @@ const (
 // to, on UDP); mapped is A's mapped IP from the check's Binding (invalid if
 // unknown). It never releases a — the caller does — and its steps stop
 // relayReleaseReserve before t's deadline so the release has time to run.
+//
+// It never grades down for a failure the probe itself may have caused: a
+// cancelled check, a budget too short for a fair test, or a peer address it
+// could only guess are inconclusive (spec anti-goal "no new false alarms from
+// our own network").
 func relayRoundTrip(ctx context.Context, t *txn, a *allocation, original netip.Addr, server netip.AddrPort, mapped netip.Addr, opts Options) (steps []probe.StepResult, cov probe.Coverage, rtt *int64, status probe.Status) {
 	start := time.Now()
 	cov = probe.CoverageAllocation
@@ -71,10 +78,13 @@ func relayRoundTrip(ctx context.Context, t *txn, a *allocation, original netip.A
 	saved := t.deadline
 	stop := saved.Add(-relayReleaseReserve)
 	if !time.Now().Before(stop) {
-		return inconclusive("no time left for the relay test")
+		return inconclusive(reasonNoTime)
 	}
 	t.deadline = stop
-	defer func() { t.deadline = saved }()
+	// While the test runs, A's reads end on cancel and Data indications read
+	// during CreatePermission are kept for the loop.
+	t.ctx, t.collect = ctx, true
+	defer func() { t.deadline, t.ctx, t.collect = saved, nil, false; t.dropIndications() }()
 
 	network := "udp4"
 	if r.Addr().Is6() {
@@ -89,12 +99,13 @@ func relayRoundTrip(ctx context.Context, t *txn, a *allocation, original netip.A
 	defer stopOnCancel()
 	localPort := addrPortOf(b.LocalAddr()).Port()
 
-	// 1. B's public address.
+	// 1. B's public address. The Binding gets at most a third of what is
+	// left, so a target silent on UDP leaves time for the permission and loop.
 	var pub netip.AddrPort
 	source := peerAddrRoute
 	srv := netip.AddrPortFrom(server.Addr().WithZone("").Unmap(), server.Port())
 	if srv.Addr().Is6() == r.Addr().Is6() {
-		if ap, ok := peerBinding(b, srv, stop); ok {
+		if ap, ok := peerBinding(b, srv, time.Now().Add(min(peerBindingWait, time.Until(stop)/3))); ok {
 			pub, source = ap, peerAddrLearned
 		}
 	}
@@ -114,33 +125,51 @@ func relayRoundTrip(ctx context.Context, t *txn, a *allocation, original netip.A
 	if a.creds != nil {
 		password = a.creds.password
 	}
-	perm := createPermission(t, a, pub, password)
-	if perm.Status != probe.StatusHealthy && source == peerAddrRoute {
-		// The peer IP was a guess (e.g. a private route IP behind NAT): a
-		// refusal may be about our guess, not the server.
-		perm.Status = probe.StatusHealthy
-		steps = append(steps, perm)
-		return inconclusive("permission for a guessed peer address failed; this host's public " + network[3:] + " address is unknown")
-	}
-	steps = append(steps, perm)
+	permStart := time.Now()
+	perm, what, permErr := createPermission(t, a, pub, password)
 	if perm.Status != probe.StatusHealthy {
+		notRed := func(msg, why string) ([]probe.StepResult, probe.Coverage, *int64, probe.Status) {
+			perm.Status, perm.Code, perm.Message = probe.StatusHealthy, "INCONCLUSIVE", msg
+			steps = append(steps, perm)
+			return inconclusive(why)
+		}
+		switch {
+		case ctx.Err() != nil:
+			return notRed("permission request interrupted", ctxReason(ctx))
+		case errors.Is(permErr, errNoBudget):
+			return notRed("CreatePermission not sent: no time left", reasonNoTime)
+		case isTimeout(permErr) && stop.Sub(permStart) < fairWindow(a, permMinWindow):
+			return notRed(fmt.Sprintf("no CreatePermission response in the %d ms left", stop.Sub(permStart).Milliseconds()), reasonNoTime)
+		case source == peerAddrRoute:
+			// The peer IP was a guess (e.g. a private route IP behind NAT): a
+			// refusal may be about our guess, not the server.
+			return notRed(fmt.Sprintf("permission for the guessed peer address %s not granted (%s)", pub.Addr(), what),
+				"this host's public "+network[3:]+" address is unknown")
+		}
+		steps = append(steps, perm)
 		return steps, cov, nil, perm.Status
 	}
+	steps = append(steps, perm)
 
-	// 3–4. B echoes tokens arriving from R; open B's path to R; loop.
+	// 3–4. B answers each token arriving from R with its own unpredictable
+	// reply token, so only a datagram that really reached B can complete the
+	// loop (a server reflecting Send → Data proves nothing). Open B's path to
+	// R; loop.
 	tokens := make([][]byte, relayAttempts)
+	replies := make([][]byte, relayAttempts)
 	for i := range tokens {
-		tokens[i] = randomBytes(relayTokenLen)
+		tokens[i], replies[i] = randomBytes(relayTokenLen), randomBytes(relayTokenLen)
 	}
 	warm := randomBytes(relayTokenLen)
 	echoDone := make(chan struct{})
-	go func() { defer close(echoDone); echoTokens(b, r, tokens, stop) }()
+	go func() { defer close(echoDone); answerTokens(b, r, tokens, replies, stop) }()
 	defer func() { _ = b.Close(); <-echoDone }()
 
 	_, _ = b.WriteTo(warm, net.UDPAddrFromAddrPort(r))
 	warmArrived := false
 	var sentAt []time.Time
 	var looped time.Duration
+	var sendErr error
 	got := false
 attempts:
 	for i := 0; i < relayAttempts; i++ {
@@ -148,26 +177,32 @@ attempts:
 		if !now.Before(stop) {
 			break
 		}
-		if err := t.send(sendIndication(pub, tokens[i])); err != nil {
+		if sendErr = t.send(sendIndication(pub, tokens[i])); sendErr != nil {
 			break
 		}
 		sentAt = append(sentAt, now)
 		until := now.Add(stop.Sub(now) / time.Duration(relayAttempts-i))
 		for {
-			_, attrs, err := t.nextIndication(until)
+			ind, err := t.nextIndication(until)
 			if err != nil {
-				if isTimeout(err) {
+				if isTimeout(err) && ctx.Err() == nil {
 					continue attempts
 				}
 				break attempts
 			}
-			data := attrs[attrData]
+			// Only data from B's IP (the one the permission names) counts;
+			// the port is not compared, as it is a guess unless learned.
+			from, ok := parseXORAddrPort(ind.attrs[attrXORPeerAddress], ind.txID)
+			if !ok || from.Addr().WithZone("").Unmap() != pub.Addr() {
+				continue
+			}
+			data := ind.attrs[attrData]
 			if bytes.Equal(data, warm) {
 				warmArrived = true
 				continue
 			}
 			for j := range sentAt {
-				if bytes.Equal(data, tokens[j]) {
+				if bytes.Equal(data, replies[j]) {
 					looped, got = time.Since(sentAt[j]), true
 					break attempts
 				}
@@ -182,10 +217,19 @@ attempts:
 			Message: fmt.Sprintf("media relayed both ways via %s", r), RTTMs: ms})
 		return steps, cov, &ms, probe.WorstStatus(stepStatuses(steps)...)
 	}
+	if ctx.Err() != nil {
+		return inconclusive(ctxReason(ctx))
+	}
 	if len(sentAt) == 0 {
-		return inconclusive("no time left for the round-trip")
+		if sendErr != nil && !isTimeout(sendErr) {
+			return inconclusive("could not send through the server connection: " + probe.CleanText(redact(sendErr.Error(), password), maxTLSTextRunes))
+		}
+		return inconclusive(reasonNoTime)
 	}
 	lost := fmt.Sprintf("no data came back through %s in %d attempts", r, len(sentAt))
+	if waited := time.Since(sentAt[0]); waited < fairWindow(a, relayMinLoopWindow) {
+		return inconclusive(fmt.Sprintf("%s; %s (waited %d ms)", lost, reasonNoTime, waited.Milliseconds()))
+	}
 
 	// A lost token is the relay's fault only once our side is ruled out.
 	switch {
@@ -194,6 +238,9 @@ attempts:
 		// name the wrong IP: never red, even on a trusted network.
 		return inconclusive(lost + "; this host's public " + network[3:] + " address is unknown")
 	case opts.TrustPeerNetwork:
+		// The caller vouches for this host's UDP (public IP or 1:1 NAT, no
+		// filtering): with B's address learned or mapped, a lost token is the
+		// relay's fault.
 	case source != peerAddrLearned:
 		return inconclusive(lost + "; the peer socket's public address could not be learned")
 	case pub.Addr() != m || pub.Port() != localPort:
@@ -204,16 +251,37 @@ attempts:
 	return loop(probe.StatusDown, "NO MEDIA", "relay allocated but media does not flow ("+lost+")")
 }
 
+const (
+	// reasonNoTime explains an inconclusive test cut short by the budget.
+	reasonNoTime = "not enough time left to test media"
+	// relayMinLoopWindow and permMinWindow are the least time a lost token or
+	// an unanswered CreatePermission must have been given (and at least twice
+	// the Allocate's round-trip) before it can count against the server. The
+	// permission's floor allows one UDP retransmission (RTO 500 ms).
+	relayMinLoopWindow = 300 * time.Millisecond
+	permMinWindow      = 2 * stunInitialRTO
+)
+
+// fairWindow is the least wait that can fairly fail a request on a's server:
+// floor, or twice the round-trip its Allocate took if longer.
+func fairWindow(a *allocation, floor time.Duration) time.Duration {
+	return max(floor, 2*a.rtt)
+}
+
+// ctxReason says why a done ctx ended the test.
+func ctxReason(ctx context.Context) string {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return "check cancelled"
+	}
+	return reasonNoTime
+}
+
 // peerBinding sends a STUN Binding from b to server and returns b's mapped
-// address, retransmitting on RTO 500 ms doubling, for at most peerBindingWait
-// and never past until.
+// address, retransmitting on RTO 500 ms doubling, until until.
 func peerBinding(b net.PacketConn, server netip.AddrPort, until time.Time) (netip.AddrPort, bool) {
 	defer func() { _ = b.SetReadDeadline(time.Time{}) }()
 	req, txID := buildRequest(stunMsgBindingRequest, nil, nil)
 	dst := net.UDPAddrFromAddrPort(server)
-	if end := time.Now().Add(peerBindingWait); end.Before(until) {
-		until = end
-	}
 	buf := make([]byte, udpBufSize)
 	rto := stunInitialRTO
 	var next time.Time
@@ -259,14 +327,14 @@ func peerBinding(b net.PacketConn, server netip.AddrPort, until time.Time) (neti
 	}
 }
 
-// echoTokens plays the remote peer: a datagram from r carrying one of tokens
-// is sent back to r; anything else is ignored. It returns when b is closed,
-// at until, or after a bounded number of echoes.
-func echoTokens(b net.PacketConn, r netip.AddrPort, tokens [][]byte, until time.Time) {
+// answerTokens plays the remote peer: a datagram from r carrying tokens[i] is
+// answered with replies[i] to r; anything else is ignored. It returns when b
+// is closed, at until, or after a bounded number of replies.
+func answerTokens(b net.PacketConn, r netip.AddrPort, tokens, replies [][]byte, until time.Time) {
 	_ = b.SetReadDeadline(until)
 	dst := net.UDPAddrFromAddrPort(r)
 	buf := make([]byte, udpBufSize)
-	for echoed := 0; echoed < 2*len(tokens); {
+	for answered := 0; answered < 2*len(tokens); {
 		n, from, err := b.ReadFrom(buf)
 		if err != nil {
 			return
@@ -274,10 +342,10 @@ func echoTokens(b net.PacketConn, r netip.AddrPort, tokens [][]byte, until time.
 		if addrPortOf(from) != r {
 			continue
 		}
-		for _, tok := range tokens {
+		for i, tok := range tokens {
 			if bytes.Equal(buf[:n], tok) {
-				_, _ = b.WriteTo(tok, dst)
-				echoed++
+				_, _ = b.WriteTo(replies[i], dst)
+				answered++
 				break
 			}
 		}
@@ -285,8 +353,10 @@ func echoTokens(b net.PacketConn, r netip.AddrPort, tokens [][]byte, until time.
 }
 
 // createPermission installs a permission for peer's IP on a (RFC 8656 §9),
-// authenticated when a was, retried once on 438 Stale Nonce.
-func createPermission(t *txn, a *allocation, peer netip.AddrPort, password string) probe.StepResult {
+// authenticated when a was, retried once on 438 Stale Nonce. what describes
+// a failure without a verdict ("500 Server Error", "no response"); err is the
+// transaction error when no response came.
+func createPermission(t *txn, a *allocation, peer netip.AddrPort, password string) (step probe.StepResult, what string, err error) {
 	start := time.Now()
 	mk := func(status probe.Status, code, msg string) probe.StepResult {
 		return probe.StepResult{Name: stepRelayPermission, Status: status, Code: code, Message: msg, RTTMs: time.Since(start).Milliseconds()}
@@ -297,12 +367,13 @@ func createPermission(t *txn, a *allocation, peer netip.AddrPort, password strin
 		msgType, resp, err := t.do(buildRequestTx(stunMsgCreatePermRequest, attrs, a.creds, txID), txID)
 		if err != nil {
 			if isTimeout(err) {
-				return mk(probe.StatusDown, "TIMEOUT", "no CreatePermission response before the deadline")
+				return mk(probe.StatusDown, "TIMEOUT", "no CreatePermission response before the deadline"), "no response", err
 			}
-			return mk(probe.StatusDown, "ERROR", fmt.Sprintf("CreatePermission failed (%s)", redact(err.Error(), password)))
+			text := redact(err.Error(), password)
+			return mk(probe.StatusDown, "ERROR", fmt.Sprintf("CreatePermission failed (%s)", text)), text, err
 		}
 		if msgType == stunMsgCreatePermSuccess {
-			return mk(probe.StatusHealthy, "OK", fmt.Sprintf("Permission created for peer %s", peer.Addr()))
+			return mk(probe.StatusHealthy, "OK", fmt.Sprintf("Permission created for peer %s", peer.Addr())), "", nil
 		}
 		code, reason := parseErrorCode(resp[attrErrorCode])
 		reason = serverText(reason, password)
@@ -310,10 +381,11 @@ func createPermission(t *txn, a *allocation, peer netip.AddrPort, password strin
 			refreshChallenge(a.creds, resp)
 			continue
 		}
+		what = fmt.Sprintf("%d %s", code, reason)
 		if code == 403 {
-			return mk(probe.StatusWarn, "403", fmt.Sprintf("server policy forbids peer address %s (403 %s)", peer.Addr(), reason))
+			return mk(probe.StatusWarn, "403", fmt.Sprintf("server policy forbids peer address %s (403 %s)", peer.Addr(), reason)), what, nil
 		}
-		return mk(probe.StatusDown, strconv.Itoa(code), fmt.Sprintf("CreatePermission rejected (%d %s)", code, reason))
+		return mk(probe.StatusDown, strconv.Itoa(code), fmt.Sprintf("CreatePermission rejected (%d %s)", code, reason)), what, nil
 	}
 }
 

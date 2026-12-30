@@ -3,6 +3,7 @@ package turn
 import (
 	"context"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -203,8 +204,9 @@ func runAllocation(ctx context.Context, tx *txn, o openAllocation, target, mappe
 		var again *netip.AddrPort
 		alloc, step, cov, again = allocate(tx, addrFamily(alt.Addr()), c)
 		if again != nil {
-			step.Status = probe.StatusDown
-			step.Message = fmt.Sprintf("alternate server redirected again (to %s); only one redirect is followed", again)
+			// Our one-redirect limit, not proof the service is broken: warn.
+			step.Status = probe.StatusWarn
+			step.Message = fmt.Sprintf("redirected twice; only one redirect is followed (the alternate pointed to %s)", again)
 		}
 		out.steps = append(out.steps, step)
 	}
@@ -224,6 +226,9 @@ func runAllocation(ctx context.Context, tx *txn, o openAllocation, target, mappe
 		var relaySteps []probe.StepResult
 		relaySteps, out.cov, out.relayRTT, _ = relayRoundTrip(ctx, tx, alloc, target, server, mapped, opts)
 		out.steps = append(out.steps, relaySteps...)
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		tx.deadline = time.Now() // cancelled: the release gets only its own grace
 	}
 	out.steps = append(out.steps, release(tx, alloc))
 	return out

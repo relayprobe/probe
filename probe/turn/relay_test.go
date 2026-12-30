@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -29,9 +30,10 @@ type fakeRelay struct {
 	mu          sync.Mutex
 	client      func([]byte) // writes to the allocation's client
 	perms       map[netip.Addr]bool
-	dropSend    bool // ignore Send indications (relay → peer broken)
-	dropInbound bool // ignore peer datagrams (peer → relay broken)
-	openRelay   bool // allocate without authentication
+	dropSend    bool           // ignore Send indications (relay → peer broken)
+	dropInbound bool           // ignore peer datagrams (peer → relay broken)
+	openRelay   bool           // allocate without authentication
+	fakePeer    netip.AddrPort // if set, Data indications claim this peer address
 	inbound     []netip.AddrPort
 	wg          sync.WaitGroup
 }
@@ -115,6 +117,9 @@ func (f *fakeRelay) serveRelay() {
 		f.inbound = append(f.inbound, peer)
 		deliver := !f.dropInbound && f.perms[peer.Addr().Unmap()] && f.client != nil
 		client := f.client
+		if f.fakePeer.IsValid() {
+			peer = f.fakePeer
+		}
 		f.mu.Unlock()
 		if !deliver {
 			continue
@@ -152,6 +157,7 @@ type spyPeer struct {
 	net.PacketConn
 	mu    sync.Mutex
 	sent  []netip.AddrPort
+	data  [][]byte // payload of each sent datagram, parallel to sent
 	local netip.AddrPort
 }
 
@@ -159,9 +165,23 @@ func (p *spyPeer) WriteTo(b []byte, addr net.Addr) (int, error) {
 	p.mu.Lock()
 	if ua, ok := addr.(*net.UDPAddr); ok {
 		p.sent = append(p.sent, ua.AddrPort())
+		p.data = append(p.data, append([]byte(nil), b...))
 	}
 	p.mu.Unlock()
 	return p.PacketConn.WriteTo(b, addr)
+}
+
+// payloads returns what B sent to ap.
+func (p *spyPeer) payloads(ap netip.AddrPort) [][]byte {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out [][]byte
+	for i, s := range p.sent {
+		if s.Addr().Unmap() == ap.Addr().Unmap() && s.Port() == ap.Port() {
+			out = append(out, p.data[i])
+		}
+	}
+	return out
 }
 
 func (p *spyPeer) sentTo(ap netip.AddrPort) int {
@@ -597,6 +617,13 @@ func TestRelayIPv6FallbackTo4(t *testing.T) {
 			}
 			if !hasStep(res.Steps, "Relay Round-trip", probe.StatusHealthy, "relay test inconclusive from this network") {
 				t.Errorf("steps %+v", res.Steps)
+			}
+			// The permission step says what happened, without a red verdict's wording.
+			perm, _ := findStep(res.Steps, stepRelayPermission)
+			if perm.Status != probe.StatusHealthy || perm.Code != "INCONCLUSIVE" ||
+				strings.Contains(perm.Message, "CreatePermission rejected") || strings.Contains(perm.Message, "forbids") ||
+				!strings.Contains(perm.Message, "guessed peer address") || !strings.Contains(perm.Message, strconv.Itoa(code)) {
+				t.Errorf("permission step = %+v", perm)
 			}
 		})
 	}

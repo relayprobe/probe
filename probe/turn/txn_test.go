@@ -2,11 +2,13 @@ package turn
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/md5"
 	"crypto/sha1"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"net"
 	"net/netip"
 	"strings"
@@ -115,6 +117,7 @@ func TestTxnStreamFramingAndBound(t *testing.T) {
 			return []fakeReply{{Data: append(ind, resp...)}}
 		})
 		tx := newTestTxn(t, s, 2*time.Second)
+		tx.collect = true
 
 		req, id := buildRequest(stunMsgBindingRequest, nil, nil)
 		typ, attrs, err := tx.do(req, id)
@@ -124,9 +127,9 @@ func TestTxnStreamFramingAndBound(t *testing.T) {
 		if got, _ := parseXORAddress(attrs[attrXORMappedAddress], id); got != testMapped.String() {
 			t.Fatalf("mapped = %q", got)
 		}
-		ityp, iattrs, err := tx.nextIndication(time.Now().Add(200 * time.Millisecond))
-		if err != nil || ityp != stunMsgDataIndication || string(iattrs[attrData]) != "first" {
-			t.Fatalf("nextIndication = (%#x, %q, %v), want the first message of the write", ityp, iattrs[attrData], err)
+		m, err := tx.nextIndication(time.Now().Add(200 * time.Millisecond))
+		if err != nil || m.msgType != stunMsgDataIndication || string(m.attrs[attrData]) != "first" {
+			t.Fatalf("nextIndication = (%#x, %q, %v), want the first message of the write", m.msgType, m.attrs[attrData], err)
 		}
 	})
 
@@ -242,6 +245,7 @@ func TestTxnQueuesDataIndications(t *testing.T) {
 		return ok(r)
 	})
 	tx := newTestTxn(t, s, 2*time.Second)
+	tx.collect = true
 
 	for i := 0; i < 2; i++ { // second do reuses the read buffer
 		req, id := buildRequest(stunMsgBindingRequest, nil, nil)
@@ -250,20 +254,23 @@ func TestTxnQueuesDataIndications(t *testing.T) {
 		}
 	}
 
-	typ, attrs, err := tx.nextIndication(time.Now().Add(200 * time.Millisecond))
-	if err != nil || typ != stunMsgDataIndication {
-		t.Fatalf("nextIndication = (%#x, %v), want queued Data indication", typ, err)
+	m, err := tx.nextIndication(time.Now().Add(200 * time.Millisecond))
+	if err != nil || m.msgType != stunMsgDataIndication {
+		t.Fatalf("nextIndication = (%#x, %v), want queued Data indication", m.msgType, err)
 	}
-	if string(attrs[attrData]) != "token-0123456789" {
-		t.Fatalf("DATA = %q, corrupted by buffer reuse?", attrs[attrData])
+	if string(m.attrs[attrData]) != "token-0123456789" {
+		t.Fatalf("DATA = %q, corrupted by buffer reuse?", m.attrs[attrData])
 	}
-	if len(attrs[attrXORPeerAddress]) != 8 {
-		t.Fatalf("XOR-PEER-ADDRESS missing")
+	if got, ok := parseXORAddrPort(m.attrs[attrXORPeerAddress], m.txID); !ok || got != peer {
+		t.Fatalf("XOR-PEER-ADDRESS = %v (%v), want %s decoded with the indication's txID", got, ok, peer)
+	}
+	if tx.queuedBytes != 0 {
+		t.Errorf("queuedBytes = %d after draining, want 0", tx.queuedBytes)
 	}
 
 	// Nothing more queued: a read until `until` times out promptly.
 	start := time.Now()
-	if _, _, err := tx.nextIndication(time.Now().Add(150 * time.Millisecond)); err == nil {
+	if _, err := tx.nextIndication(time.Now().Add(150 * time.Millisecond)); err == nil {
 		t.Fatal("expected timeout with empty queue")
 	}
 	if el := time.Since(start); el > 400*time.Millisecond {
@@ -272,9 +279,98 @@ func TestTxnQueuesDataIndications(t *testing.T) {
 
 	// Newly read (pushed) indication.
 	s.push(stunMsg(stunMsgDataIndication, [12]byte{9}, stunAttr{typ: attrData, val: []byte("pushed")}))
-	_, attrs, err = tx.nextIndication(time.Now().Add(time.Second))
-	if err != nil || string(attrs[attrData]) != "pushed" {
-		t.Fatalf("nextIndication (pushed) = (%q, %v)", attrs[attrData], err)
+	m, err = tx.nextIndication(time.Now().Add(time.Second))
+	if err != nil || string(m.attrs[attrData]) != "pushed" {
+		t.Fatalf("nextIndication (pushed) = (%q, %v)", m.attrs[attrData], err)
+	}
+}
+
+// TestTxnDropsIndicationsWhenNotCollecting: outside a relay test, Data
+// indications read during a transaction are not held.
+func TestTxnDropsIndicationsWhenNotCollecting(t *testing.T) {
+	s := newFakeUDPServer(t)
+	ok := bindingOK(testMapped)
+	s.handle(stunMsgBindingRequest, func(r fakeRequest) []fakeReply {
+		ind := stunMsg(stunMsgDataIndication, otherTxID(r.TxID), stunAttr{typ: attrData, val: []byte("x")})
+		return append([]fakeReply{{Data: ind}}, ok(r)...)
+	})
+	tx := newTestTxn(t, s, 2*time.Second)
+	req, id := buildRequest(stunMsgBindingRequest, nil, nil)
+	if _, _, err := tx.do(req, id); err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	if n := len(tx.indications); n != 0 {
+		t.Fatalf("queued %d indications while not collecting, want 0", n)
+	}
+}
+
+// TestTxnIndicationQueueByteCap: large indications stop being queued once
+// maxQueuedBytes is reached, well before the count cap.
+func TestTxnIndicationQueueByteCap(t *testing.T) {
+	s := newFakeUDPServer(t)
+	ok := bindingOK(testMapped)
+	big := bytes.Repeat([]byte{0x5A}, 60000)
+	s.handle(stunMsgBindingRequest, func(r fakeRequest) []fakeReply {
+		ind := stunMsg(stunMsgDataIndication, otherTxID(r.TxID), stunAttr{typ: attrData, val: big})
+		var out []fakeReply
+		for i := 0; i < 10; i++ {
+			out = append(out, fakeReply{Data: ind})
+		}
+		return append(out, ok(r)...)
+	})
+	tx := newTestTxn(t, s, 2*time.Second)
+	tx.collect = true
+	req, id := buildRequest(stunMsgBindingRequest, nil, nil)
+	if _, _, err := tx.do(req, id); err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	if n := len(tx.indications); n == 0 || n*len(big) > maxQueuedBytes {
+		t.Fatalf("queued %d × %d bytes, want 1..%d bytes", n, len(big), maxQueuedBytes)
+	}
+	if tx.queuedBytes > maxQueuedBytes {
+		t.Fatalf("queuedBytes = %d > %d", tx.queuedBytes, maxQueuedBytes)
+	}
+}
+
+// TestTxnHonoursContext: with ctx set, a cancel ends a pending transaction
+// and an indication wait at once; without it only the deadline counts.
+func TestTxnHonoursContext(t *testing.T) {
+	s := newFakeUDPServer(t) // silent
+	for _, wait := range []string{"do", "nextIndication"} {
+		t.Run(wait, func(t *testing.T) {
+			tx := newTestTxn(t, s, 3*time.Second)
+			ctx, cancel := context.WithCancel(context.Background())
+			tx.ctx = ctx
+			time.AfterFunc(100*time.Millisecond, cancel)
+			start := time.Now()
+			var err error
+			if wait == "do" {
+				req, id := buildRequest(stunMsgBindingRequest, nil, nil)
+				_, _, err = tx.do(req, id)
+			} else {
+				_, err = tx.nextIndication(time.Now().Add(3 * time.Second))
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("err = %v, want context.Canceled", err)
+			}
+			if el := time.Since(start); el > time.Second {
+				t.Errorf("returned after %v, want soon after the cancel", el)
+			}
+		})
+	}
+}
+
+func TestTxnNoBudgetIsDistinct(t *testing.T) {
+	s := newFakeUDPServer(t)
+	s.handle(stunMsgBindingRequest, bindingOK(testMapped))
+	tx := newTestTxn(t, s, 0)
+	req, id := buildRequest(stunMsgBindingRequest, nil, nil)
+	if _, _, err := tx.do(req, id); !errors.Is(err, errNoBudget) || !isTimeout(err) {
+		t.Fatalf("err = %v, want errNoBudget (a timeout)", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := len(s.requests(stunMsgBindingRequest)); n != 0 {
+		t.Errorf("server saw %d requests, want 0 (never sent)", n)
 	}
 }
 
@@ -294,6 +390,7 @@ func TestTxnIndicationQueueIsBounded(t *testing.T) {
 		return append(out, ok(r)...)
 	})
 	tx := newTestTxn(t, s, 3*time.Second)
+	tx.collect = true
 
 	req, id := buildRequest(stunMsgBindingRequest, nil, nil)
 	if _, _, err := tx.do(req, id); err != nil {
@@ -412,7 +509,7 @@ func TestTxnStreamDeadlineMidFrameNoDesync(t *testing.T) {
 		return bindingOK(testMapped)(r)
 	})
 	c := dialFake(t, s)
-	tx := &txn{conn: c, deadline: time.Now().Add(200 * time.Millisecond)}
+	tx := &txn{conn: c, deadline: time.Now().Add(200 * time.Millisecond), collect: true}
 
 	req1, id1 := buildRequest(stunMsgBindingRequest, nil, nil)
 	if _, _, err := tx.do(req1, id1); err == nil {
@@ -428,9 +525,9 @@ func TestTxnStreamDeadlineMidFrameNoDesync(t *testing.T) {
 	if got, _ := parseXORAddress(attrs[attrXORMappedAddress], id2); got != testMapped.String() {
 		t.Fatalf("mapped = %q", got)
 	}
-	_, iattrs, err := tx.nextIndication(time.Now().Add(200 * time.Millisecond))
-	if err != nil || string(iattrs[attrData]) != "split-frame-data" {
-		t.Fatalf("nextIndication = (%q, %v), want the frame completed after the deadline", iattrs[attrData], err)
+	m, err := tx.nextIndication(time.Now().Add(200 * time.Millisecond))
+	if err != nil || string(m.attrs[attrData]) != "split-frame-data" {
+		t.Fatalf("nextIndication = (%q, %v), want the frame completed after the deadline", m.attrs[attrData], err)
 	}
 }
 

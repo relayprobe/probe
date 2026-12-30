@@ -45,6 +45,7 @@ const (
 	attrXORPeerAddress         uint16 = 0x0012
 	attrData                   uint16 = 0x0013
 	attrRequestedAddressFamily uint16 = 0x0017
+	attrUnknownAttributes      uint16 = 0x000A
 	attrAlternateServer        uint16 = 0x8023
 )
 

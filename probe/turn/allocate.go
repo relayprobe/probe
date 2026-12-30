@@ -3,6 +3,7 @@ package turn
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net/netip"
 	"strconv"
@@ -28,6 +29,7 @@ type allocation struct {
 	relayed  netip.AddrPort // invalid when the success response lacked XOR-RELAYED-ADDRESS
 	creds    *creds         // nil when the allocation was made without authentication
 	lifetime uint32         // seconds, from LIFETIME
+	rtt      time.Duration  // round-trip of the Allocate request that created it
 }
 
 // allocate requests a UDP relay on t (RFC 8656 §7) and grades the outcome.
@@ -74,6 +76,7 @@ func allocateOpen(t *txn, family byte, password string) openAllocation {
 	}
 	retried := false
 	for {
+		sent := time.Now()
 		msgType, resp, txID, err := doAllocate(t, o.attrs, nil)
 		if err != nil {
 			o.step = o.mk(notAnswering(err, password))
@@ -81,6 +84,7 @@ func allocateOpen(t *txn, family byte, password string) openAllocation {
 		}
 		if msgType == stunMsgAllocateSuccess {
 			a, ok := newAllocation(resp, txID, nil)
+			a.rtt = time.Since(sent)
 			o.alloc = a
 			if !ok {
 				o.step = o.mk(probe.StatusDown, "MALFORMED", "malformed Allocate success (no XOR-RELAYED-ADDRESS)")
@@ -94,7 +98,7 @@ func allocateOpen(t *txn, family byte, password string) openAllocation {
 		reason = serverText(reason, password)
 		// RFC 8656 §7.2: 440 for an IPv6 REQUESTED-ADDRESS-FAMILY → one retry
 		// without the attribute (an IPv4 relay is still a relay to test).
-		if code == 440 && len(o.attrs) > 1 && !retried {
+		if familyRefused(code, resp) && len(o.attrs) > 1 && !retried {
 			retried, o.attrs = true, o.attrs[:1]
 			continue
 		}
@@ -129,12 +133,18 @@ func allocateAuth(t *txn, o openAllocation, c *creds) (alloc *allocation, step p
 	ac := &creds{username: c.username, password: c.password, realm: o.realm, nonce: o.nonce}
 	staleRetried, familyRetried := false, false
 	for {
+		sent := time.Now()
 		msgType, resp, txID, err := doAllocate(t, attrs, ac)
 		if err != nil {
+			if t.udp && isTimeout(err) && !errors.Is(err, errNoBudget) {
+				// The answer may be lost while the allocation exists: free it.
+				blindRelease(t, ac)
+			}
 			return nil, mk(notAnswering(err, c.password)), reach, nil
 		}
 		if msgType == stunMsgAllocateSuccess {
 			a, ok := newAllocation(resp, txID, ac)
+			a.rtt = time.Since(sent)
 			if !ok {
 				return a, mk(probe.StatusDown, "MALFORMED", "malformed Allocate success (no XOR-RELAYED-ADDRESS)"), reach, nil
 			}
@@ -147,7 +157,7 @@ func allocateAuth(t *txn, o openAllocation, c *creds) (alloc *allocation, step p
 			refreshChallenge(ac, resp)
 			continue
 		}
-		if code == 440 && len(attrs) > 1 && !familyRetried {
+		if familyRefused(code, resp) && len(attrs) > 1 && !familyRetried {
 			familyRetried, attrs = true, attrs[:1]
 			continue
 		}
@@ -157,6 +167,34 @@ func allocateAuth(t *txn, o openAllocation, c *creds) (alloc *allocation, step p
 		st, errCode, msg, alt := gradeAllocateError(code, reason, resp)
 		return nil, mk(st, errCode, msg), reach, alt
 	}
+}
+
+// familyRefused reports an Allocate error that refuses the IPv6
+// REQUESTED-ADDRESS-FAMILY: 440, or 420 Unknown Attribute listing it.
+func familyRefused(code int, resp map[uint16][]byte) bool {
+	if code == 440 {
+		return true
+	}
+	if code != 420 {
+		return false
+	}
+	list := resp[attrUnknownAttributes]
+	for i := 0; i+2 <= len(list); i += 2 {
+		if binary.BigEndian.Uint16(list[i:]) == attrRequestedAddressFamily {
+			return true
+		}
+	}
+	return false
+}
+
+// blindRelease sends one Refresh LIFETIME=0 with c, past the deadline within
+// releaseGrace, and does not wait: after an unanswered authenticated Allocate
+// on UDP, the allocation may exist even though its success response was lost
+// (a 437 for one that does not exist is equally ignored).
+func blindRelease(t *txn, c *creds) {
+	req, _ := buildRequest(stunMsgRefreshRequest, []stunAttr{{typ: attrLifetime, val: []byte{0, 0, 0, 0}}}, c)
+	_ = t.conn.SetWriteDeadline(time.Now().Add(releaseGrace))
+	_, _ = t.conn.Write(req)
 }
 
 // doAllocate sends one Allocate request and returns the matching response.

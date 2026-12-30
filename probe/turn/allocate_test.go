@@ -412,6 +412,53 @@ func TestAllocateIPv6FamilyFallback(t *testing.T) {
 	}
 }
 
+// TestAllocate420UnknownFamily: a server that does not know
+// REQUESTED-ADDRESS-FAMILY answers 420 listing 0x0017 — same IPv4 retry as 440.
+func TestAllocate420UnknownFamily(t *testing.T) {
+	unknown := func(attrs ...uint16) stunAttr {
+		v := make([]byte, 0, 2*len(attrs))
+		for _, a := range attrs {
+			v = binary.BigEndian.AppendUint16(v, a)
+		}
+		return stunAttr{typ: attrUnknownAttributes, val: v}
+	}
+	v6Unknown := func(r fakeRequest) []fakeReply {
+		if _, v6 := r.Attrs[attrRequestedAddressFamily]; v6 {
+			return allocErrorFor(r, 420, "Unknown Attribute", unknown(0x8022, attrRequestedAddressFamily))
+		}
+		return allocSuccessFor(r)
+	}
+	for name, tc := range map[string]struct {
+		c       *creds
+		handler fakeHandler
+		reqs    int
+	}{
+		"unauthenticated":      {nil, v6Unknown, 2},
+		"after auth challenge": {testCreds(), authFlow(func(r fakeRequest, _ int) []fakeReply { return v6Unknown(r) }), 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newFakeUDPServer(t)
+			s.handle(stunMsgAllocateRequest, tc.handler)
+			a, step, cov, _ := allocate(newTxn(t, s, time.Second), 0x02, tc.c)
+			if a == nil || cov != probe.CoverageAllocation || step.Status == probe.StatusDown {
+				t.Fatalf("got alloc %+v step %+v cov %s", a, step, cov)
+			}
+			if n := len(s.requests(stunMsgAllocateRequest)); n != tc.reqs {
+				t.Fatalf("Allocate requests = %d, want %d", n, tc.reqs)
+			}
+		})
+	}
+	// 420 naming some other attribute is not retried: down.
+	s := newFakeUDPServer(t)
+	s.handle(stunMsgAllocateRequest, func(r fakeRequest) []fakeReply {
+		return allocErrorFor(r, 420, "Unknown Attribute", unknown(0x8022))
+	})
+	_, step, _, _ := allocate(newTxn(t, s, time.Second), 0x02, nil)
+	if step.Status != probe.StatusDown || len(s.requests(stunMsgAllocateRequest)) != 1 {
+		t.Errorf("420 other: step %+v, requests %d", step, len(s.requests(stunMsgAllocateRequest)))
+	}
+}
+
 func TestAllocateTryAlternate(t *testing.T) {
 	want := netip.MustParseAddrPort("192.0.2.10:3479")
 	for _, withCreds := range []bool{false, true} {
@@ -659,8 +706,12 @@ func TestTryAlternate(t *testing.T) {
 			return allocErrorFor(r, 300, "Try Alternate", alternateAttr(altAP))
 		})
 		res := Check(context.Background(), Options{URL: "turn:" + first.addr(), Timeout: 2 * time.Second, AllowPrivate: true})
-		if res.Status != probe.StatusDown || res.Coverage != probe.CoverageReachability {
+		// Our one-redirect limit, not a server failure: warn, not down.
+		if res.Status != probe.StatusWarn || res.Coverage != probe.CoverageReachability {
 			t.Fatalf("got %s/%s %q", res.Status, res.Coverage, res.Summary)
+		}
+		if !hasStep(res.Steps, stepAllocate, probe.StatusWarn, "redirected twice; only one redirect is followed") {
+			t.Errorf("steps %+v", res.Steps)
 		}
 		if n := len(first.requests(stunMsgAllocateRequest)); n != 1 {
 			t.Errorf("original Allocate requests = %d, want 1", n)

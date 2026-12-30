@@ -265,9 +265,10 @@ func TestSilentTargetsWithinBudget(t *testing.T) {
 		name    string
 		script  func(s *fakeServer)
 		release bool // every server must see a release attempt
+		blind   bool // the primary (first) server must see a blind release
 	}{
-		{"silent everywhere", func(*fakeServer) {}, false},
-		{"silent after Binding", func(s *fakeServer) { s.handle(stunMsgBindingRequest, bindingEcho) }, false},
+		{"silent everywhere", func(*fakeServer) {}, false, false},
+		{"silent after Binding", func(s *fakeServer) { s.handle(stunMsgBindingRequest, bindingEcho) }, false, false},
 		{"silent on authenticated Allocate", func(s *fakeServer) {
 			s.handle(stunMsgBindingRequest, bindingEcho)
 			s.handle(stunMsgAllocateRequest, func(r fakeRequest) []fakeReply {
@@ -276,11 +277,11 @@ func TestSilentTargetsWithinBudget(t *testing.T) {
 				}
 				return challengeFor(r, "nonce-1")
 			})
-		}, false},
+		}, false, true},
 		{"silent after allocation", func(s *fakeServer) {
 			s.handle(stunMsgBindingRequest, bindingEcho)
 			s.handle(stunMsgAllocateRequest, allocSuccessFor) // open relay; then nothing answers
-		}, true},
+		}, true, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -298,10 +299,28 @@ func TestSilentTargetsWithinBudget(t *testing.T) {
 			if len(res.Addresses) != 4 {
 				t.Errorf("addresses = %+v", res.Addresses)
 			}
+			if tc.name == "silent everywhere" && res.TotalRTTMs != 0 {
+				t.Errorf("TotalRTTMs = %d, want 0 when no Binding was answered", res.TotalRTTMs)
+			}
 			if tc.release {
 				for i, s := range servers {
 					if len(s.requests(stunMsgRefreshRequest)) == 0 {
 						t.Errorf("%s: no release attempt", ips[i])
+					}
+				}
+			}
+			if tc.blind {
+				// Only the primary sends an authenticated Allocate; its lost
+				// answer may hide a created allocation, so one blind
+				// authenticated Refresh LIFETIME=0 frees it.
+				time.Sleep(50 * time.Millisecond) // the blind Refresh is not awaited
+				refs := servers[0].requests(stunMsgRefreshRequest)
+				if len(refs) != 1 || !refreshLifetimeZero(refs[0]) || !isAuthenticated(refs[0]) || string(refs[0].Attrs[attrNonce]) != "nonce-1" {
+					t.Errorf("primary blind Refresh = %d, want 1 authenticated LIFETIME 0 with the challenge nonce", len(refs))
+				}
+				for i, s := range servers[1:] {
+					if n := len(s.requests(stunMsgRefreshRequest)); n != 0 {
+						t.Errorf("%s: %d Refresh, want 0", ips[i+1], n)
 					}
 				}
 			}

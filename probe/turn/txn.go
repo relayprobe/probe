@@ -1,6 +1,7 @@
 package turn
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -13,11 +14,17 @@ const (
 	stunInitialRTO       = 500 * time.Millisecond // RFC 8489 §6.2.1; doubles per retransmission
 	maxSTUNBody          = 8192                   // stream read bound for one STUN message body
 	udpBufSize           = 64 * 1024
-	maxQueuedIndications = 64 // Data indications held while a transaction is pending
+	maxQueuedIndications = 64        // Data indications held while a transaction is pending
+	maxQueuedBytes       = 256 << 10 // and their attribute bytes
 )
 
-// errSTUNTimeout is returned when no matching message arrives before the deadline.
-var errSTUNTimeout = fmt.Errorf("no STUN response before deadline: %w", os.ErrDeadlineExceeded)
+var (
+	// errSTUNTimeout is returned when no matching message arrives before the deadline.
+	errSTUNTimeout = fmt.Errorf("no STUN response before deadline: %w", os.ErrDeadlineExceeded)
+	// errNoBudget is returned when the deadline passed before the request
+	// could be sent at all: the server was never asked (still a timeout).
+	errNoBudget = fmt.Errorf("no time left to send the request: %w", os.ErrDeadlineExceeded)
+)
 
 // stunMessage is a parsed STUN message whose attribute values own their memory.
 type stunMessage struct {
@@ -28,13 +35,21 @@ type stunMessage struct {
 
 // txn runs STUN transactions over one client connection (UDP, TCP or TLS),
 // all bounded by deadline. A literal with conn, udp and deadline set is ready
-// to use; the remaining fields are internal state.
+// to use; the remaining fields are optional or internal state.
 type txn struct {
 	conn     net.Conn
 	udp      bool
 	deadline time.Time
 
+	// ctx, when set, also ends reads early once it is done (the relay test
+	// sets it; nil means only deadline counts).
+	ctx context.Context
+	// collect queues Data indications read while do waits, for
+	// nextIndication (the relay test sets it); otherwise they are dropped.
+	collect bool
+
 	indications []stunMessage // Data indications read while waiting in do
+	queuedBytes int           // attribute bytes held in indications
 	buf         []byte        // UDP datagram buffer
 	stream      []byte        // stream bytes read but not yet framed
 }
@@ -42,15 +57,20 @@ type txn struct {
 // do sends req and returns the first success/error response carrying txID
 // for the request's method.
 // Messages with other transaction IDs or an invalid header are discarded;
-// Data indications are queued for nextIndication. On UDP the request is
-// retransmitted with RTO 500 ms doubling, never past the deadline.
+// Data indications are queued for nextIndication while collect is set. On UDP
+// the request is retransmitted with RTO 500 ms doubling, never past the
+// deadline. A deadline already passed returns errNoBudget without sending.
 func (t *txn) do(req []byte, txID [12]byte) (msgType uint16, attrs map[uint16][]byte, err error) {
 	if t.deadline.IsZero() {
 		return 0, nil, errors.New("STUN transaction has no deadline")
 	}
 	if !time.Now().Before(t.deadline) {
-		return 0, nil, errSTUNTimeout
+		return 0, nil, errNoBudget
 	}
+	if err := t.ctxErr(); err != nil {
+		return 0, nil, err
+	}
+	defer t.watchCtx()()
 	if err := t.send(req); err != nil {
 		return 0, nil, err
 	}
@@ -76,6 +96,9 @@ func (t *txn) do(req []byte, txID [12]byte) (msgType uint16, attrs map[uint16][]
 			}
 			continue
 		}
+		if err := t.ctxErr(); err != nil {
+			return 0, nil, err
+		}
 		if !isTimeout(err) {
 			return 0, nil, err
 		}
@@ -95,33 +118,77 @@ func (t *txn) do(req []byte, txID [12]byte) (msgType uint16, attrs map[uint16][]
 
 // nextIndication returns a queued Data indication, or reads until one arrives,
 // discarding anything else. It gives up at until (capped by the deadline).
-func (t *txn) nextIndication(until time.Time) (msgType uint16, attrs map[uint16][]byte, err error) {
+func (t *txn) nextIndication(until time.Time) (stunMessage, error) {
 	if len(t.indications) > 0 {
 		m := t.indications[0]
 		t.indications = t.indications[1:]
-		return m.msgType, m.attrs, nil
+		t.queuedBytes -= attrBytes(m)
+		return m, nil
 	}
 	if !t.deadline.IsZero() && t.deadline.Before(until) {
 		until = t.deadline
 	}
+	if err := t.ctxErr(); err != nil {
+		return stunMessage{}, err
+	}
+	defer t.watchCtx()()
 	for {
 		m, err := t.readMessage(until)
 		if err != nil {
-			if isTimeout(err) {
-				return 0, nil, fmt.Errorf("no Data indication before deadline: %w", os.ErrDeadlineExceeded)
+			if err := t.ctxErr(); err != nil {
+				return stunMessage{}, err
 			}
-			return 0, nil, err
+			if isTimeout(err) {
+				return stunMessage{}, fmt.Errorf("no Data indication before deadline: %w", os.ErrDeadlineExceeded)
+			}
+			return stunMessage{}, err
 		}
 		if m.msgType == stunMsgDataIndication {
-			return m.msgType, m.attrs, nil
+			return m, nil
 		}
 	}
 }
 
+// enqueue holds m for nextIndication while collecting, within the count and
+// byte caps; otherwise m is dropped.
 func (t *txn) enqueue(m stunMessage) {
-	if len(t.indications) < maxQueuedIndications {
+	n := attrBytes(m)
+	if t.collect && len(t.indications) < maxQueuedIndications && t.queuedBytes+n <= maxQueuedBytes {
 		t.indications = append(t.indications, m)
+		t.queuedBytes += n
 	}
+}
+
+// dropIndications empties the queue.
+func (t *txn) dropIndications() {
+	t.indications, t.queuedBytes = nil, 0
+}
+
+func attrBytes(m stunMessage) int {
+	n := 0
+	for _, v := range m.attrs {
+		n += len(v)
+	}
+	return n
+}
+
+// ctxErr is t.ctx's error, or nil when t.ctx is unset.
+func (t *txn) ctxErr() error {
+	if t.ctx == nil {
+		return nil
+	}
+	return t.ctx.Err()
+}
+
+// watchCtx interrupts a blocked read once t.ctx is done; call the returned
+// func to stop watching. Reads re-check ctxErr after setting their deadline,
+// so a cancel racing with SetReadDeadline is not lost.
+func (t *txn) watchCtx() (stop func()) {
+	if t.ctx == nil {
+		return func() {}
+	}
+	unwatch := context.AfterFunc(t.ctx, func() { _ = t.conn.SetReadDeadline(time.Now()) })
+	return func() { unwatch() }
 }
 
 func (t *txn) send(req []byte) error {
@@ -158,6 +225,9 @@ func (t *txn) readPacket(until time.Time) ([]byte, error) {
 			t.buf = make([]byte, udpBufSize)
 		}
 		_ = t.conn.SetReadDeadline(until)
+		if err := t.ctxErr(); err != nil {
+			return nil, err
+		}
 		for {
 			n, err := t.conn.Read(t.buf)
 			if err != nil {
@@ -191,6 +261,9 @@ func (t *txn) readPacket(until time.Time) ([]byte, error) {
 		}
 		var chunk [4096]byte
 		_ = t.conn.SetReadDeadline(until)
+		if err := t.ctxErr(); err != nil {
+			return nil, err
+		}
 		n, err := t.conn.Read(chunk[:])
 		t.stream = append(t.stream, chunk[:n]...)
 		if err != nil && n == 0 {
