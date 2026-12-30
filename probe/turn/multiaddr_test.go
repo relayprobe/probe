@@ -220,6 +220,9 @@ func TestIPv6NoRouteSkipped(t *testing.T) {
 		if !strings.Contains(res.Summary, "IPv6 not tested") {
 			t.Errorf("summary %q lacks the IPv6 note", res.Summary)
 		}
+		if res.Coverage != "" {
+			t.Errorf("nothing was tested, yet coverage = %q", res.Coverage)
+		}
 		want := []probe.AddressResult{{IP: "2001:db8::1", Status: probe.StatusUnknown, Message: "IPv6 not tested (no IPv6 route from this probe)"}}
 		if len(res.Addresses) != 1 || res.Addresses[0] != want[0] {
 			t.Errorf("addresses = %+v, want %+v", res.Addresses, want)

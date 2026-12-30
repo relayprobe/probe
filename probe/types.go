@@ -79,8 +79,8 @@ type CheckResult struct {
 	RelayIP    string          `json:"relay_ip,omitempty"`
 	MappedIP   string          `json:"mapped_ip,omitempty"`
 	TLSDays    *int            `json:"tls_days_remaining,omitempty"`
-	Coverage   Coverage        `json:"coverage"`
-	TotalRTTMs int64           `json:"total_rtt_ms"` // protocol RTT (Binding / OPTIONS)
+	Coverage   Coverage        `json:"coverage,omitempty"` // empty only when Status is unknown (nothing tested)
+	TotalRTTMs int64           `json:"total_rtt_ms"`       // protocol RTT (Binding / OPTIONS)
 	RelayRTTMs *int64          `json:"relay_rtt_ms,omitempty"`
 	DurationMs int64           `json:"duration_ms"` // wall time of the whole check
 	Region     string          `json:"region,omitempty"`

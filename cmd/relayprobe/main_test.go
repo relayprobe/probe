@@ -119,13 +119,13 @@ func TestRenderHumanStripsControlCharacters(t *testing.T) {
 }
 
 func TestUnknownStatus(t *testing.T) {
-	out := render(probe.CheckResult{Kind: "turn", Status: probe.StatusUnknown, Coverage: probe.CoverageReachability,
+	out := render(probe.CheckResult{Kind: "turn", Status: probe.StatusUnknown,
 		Addresses: []probe.AddressResult{{IP: "2001:db8::1", Status: probe.StatusUnknown, Message: "IPv6 not tested (no IPv6 route from this probe)"}}})
 	if !strings.HasPrefix(out, "[unknown]") || !strings.Contains(out, "[unknown] IPv6 not tested") {
 		t.Errorf("unknown not rendered:\n%s", out)
 	}
-	if strings.Contains(out, "add --username/--credential") {
-		t.Errorf("nothing was tested; credential hint must not show:\n%s", out)
+	if strings.Contains(out, "add --username/--credential") || strings.Contains(out, "coverage:") {
+		t.Errorf("nothing was tested; no coverage line or credential hint:\n%s", out)
 	}
 	for st, want := range map[probe.Status]int{probe.StatusHealthy: 0, probe.StatusWarn: 0, probe.StatusUnknown: 0, probe.StatusDown: 1} {
 		if got := exitCode(st); got != want {

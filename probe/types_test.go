@@ -45,6 +45,23 @@ func TestCheckResultJSONFields(t *testing.T) {
 	}
 }
 
+func TestCoverageOmittedOnlyForUnknown(t *testing.T) {
+	for _, st := range []Status{StatusHealthy, StatusWarn, StatusDown} {
+		b, _ := json.Marshal(CheckResult{Status: st, Coverage: CoverageReachability})
+		var m map[string]any
+		_ = json.Unmarshal(b, &m)
+		if m["coverage"] != "reachability" {
+			t.Errorf("%s: coverage = %v, want present: %s", st, m["coverage"], b)
+		}
+	}
+	b, _ := json.Marshal(CheckResult{Status: StatusUnknown})
+	var m map[string]any
+	_ = json.Unmarshal(b, &m)
+	if _, ok := m["coverage"]; ok {
+		t.Errorf("unknown result claims coverage: %s", b)
+	}
+}
+
 func TestCoverageValues(t *testing.T) {
 	for c, want := range map[Coverage]string{
 		CoverageReachability: "reachability",

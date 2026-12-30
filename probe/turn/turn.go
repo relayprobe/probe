@@ -114,6 +114,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		// which is neither the server's failure (down) nor a pass (healthy).
 		res.ResolvedIP = resolved[0].String()
 		res.Status = probe.StatusUnknown
+		res.Coverage = "" // nothing was tested: claim no coverage
 		res.Summary = fmt.Sprintf("%s: %s", res.Target, skipNote)
 		res.Steps = []probe.StepResult{dnsStep}
 		res.Addresses = skippedResults
