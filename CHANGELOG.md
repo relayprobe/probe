@@ -5,7 +5,39 @@ All notable changes to `relayprobe` (formerly `tempophone-probe`) will be docume
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-30
+
+Verdicts now say what they verified, and a credentialed TURN check proves media
+actually flows through the relay.
+
+### Verdict changes customers will see
+- TURN Allocate errors that were warn become **down** (403, 442, 508, 401/441 after credentials, timeouts, malformed replies). 486 (quota reached) stays warn.
+- SIP 404/405 and other 4xx (and 3xx, 6xx, 501): warn → **healthy** (`reachability`: the server is alive and speaks SIP). 5xx other than 501 and no final response stay down.
+- Credentialed TURN where media does not flow: healthy → **down** (when the probe's network is trusted and the test had a fair time window; otherwise healthy with `coverage: allocation` and an "inconclusive" note). It is always inconclusive when the peer address could only be guessed (the local route IP, e.g. the IPv6→IPv4 fallback), when too little of the timeout was left, or when the check was cancelled, even with `--trust-network`.
+- Open relays (an unauthenticated Allocate succeeds): healthy → **warn**; the allocation is released after the check (immediately when no credentials are given).
+- A TURN redirect that redirects again is **warn** (only one redirect is followed).
+
+### Added
+- `coverage` on every result: `reachability`, `allocation`, `relay` or `full`; omitted when `status` is `unknown`.
+- Relay round-trip with credentials: the probe is its own peer, sends a random token through the relay and its peer socket answers with its own random token (`Relay Permission`, `Relay Round-trip` steps); `relay_rtt_ms` (omitted unless measured; a loop under 1 ms is reported as 1).
+- `Options.TrustPeerNetwork` / CLI `--trust-network`: declare that this host has unrestricted UDP, so a failed round-trip is reported as down rather than inconclusive.
+- `addresses` (items `ip`, `status`, `message`; omitted when only one address was probed): up to 4 resolved addresses are probed (IPv4 first; IPv6 skipped with a note when there is no route). Some failing → warn, all failing → down.
+- `duration_ms`: the wall time of the whole check (what `total_rtt_ms` used to be).
+- Every successful Allocate is released (Refresh `LIFETIME=0`) in a `Release Allocation` step; an unanswered authenticated Allocate over UDP is followed by one blind release.
+- SIP: matched final responses only (1xx skipped; Via branch/Call-ID/CSeq checked), Timer A retransmission, SRV lookup (`relayprobe sip <host>` without a port), bounded reads, `rport` Via.
+- TLS inspection reports expiry and the failure reason (expired, unknown authority, hostname mismatch).
+- New status value **`unknown`**: used only when nothing could be tested from this probe (e.g. every address unroutable). Not a failure; exit code stays 0.
+- Integration tests against a real coturn (`go test -tags=coturn`) and a `coturn` CI job.
+
+### Changed
+- `total_rtt_ms` now means the protocol round-trip (STUN Binding / SIP OPTIONS → accepted final response); **0 means no protocol RTT** (nothing answered).
+- SIP probes identify as `User-Agent: RelayProbe/0.4 (+https://relayprobe.com/probes)`.
+- An IPv6 relay request refused with 440, or with 420 listing `REQUESTED-ADDRESS-FAMILY`, is retried once as IPv4.
+- Server-supplied addresses (ALTERNATE-SERVER, the relayed address) may be private only if the target itself is private; link-local and metadata addresses are always refused.
+- Server-supplied text is sanitised before it reaches messages; credentials never appear in step messages, summaries or errors.
+- CLI default `--timeout` is 10 s (was 5 s); a check finishes within the timeout plus 250 ms, including release.
+
+## [0.3.0] - 2026-12-28
 
 ### Changed
 - **Renamed to RelayProbe.** Module path is now `github.com/relayprobe/probe` (was `github.com/tempophone/probe`); update imports when upgrading. CLI binary renamed `tempophone-probe` → `relayprobe` (`go install github.com/relayprobe/probe/cmd/relayprobe@latest`).

@@ -7,7 +7,7 @@ import (
 	"crypto/md5"
 	"crypto/sha1"
 	"encoding/binary"
-	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -52,65 +52,13 @@ func TestParseURL(t *testing.T) {
 }
 
 func TestCheckAgainstMockSTUNAndTURN(t *testing.T) {
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pc.Close()
-
-	go func() {
-		buf := make([]byte, 1500)
-		for {
-			n, addr, err := pc.ReadFrom(buf)
-			if err != nil || n < 20 {
-				return
-			}
-			msgType := binary.BigEndian.Uint16(buf[0:2])
-			var txID [12]byte
-			copy(txID[:], buf[8:20])
-
-			resp := make([]byte, 20)
-			switch msgType {
-			case stunMsgBindingRequest:
-				binary.BigEndian.PutUint16(resp[0:2], stunMsgBindingResponse)
-				binary.BigEndian.PutUint16(resp[2:4], 12)
-				binary.BigEndian.PutUint32(resp[4:8], stunMagicCookie)
-				copy(resp[8:20], txID[:])
-				// XOR-MAPPED-ADDRESS for 203.0.113.42:54321
-				attr := make([]byte, 12)
-				binary.BigEndian.PutUint16(attr[0:2], attrXORMappedAddress)
-				binary.BigEndian.PutUint16(attr[2:4], 8)
-				attr[5] = 0x01
-				binary.BigEndian.PutUint16(attr[6:8], 54321^uint16(stunMagicCookie>>16))
-				var c [4]byte
-				binary.BigEndian.PutUint32(c[:], stunMagicCookie)
-				ip := [4]byte{203, 0, 113, 42}
-				for i := 0; i < 4; i++ {
-					attr[8+i] = ip[i] ^ c[i]
-				}
-				resp = append(resp, attr...)
-			case stunMsgAllocateRequest:
-				// Return 401 Unauthorized (standard healthy TURN challenge)
-				msg := []byte("Unauthorized")
-				pad := (4 - (len(msg) % 4)) % 4
-				attrVal := append([]byte{0, 0, 4, 1}, msg...)
-				attrVal = append(attrVal, make([]byte, pad)...)
-				attrHdr := make([]byte, 4)
-				binary.BigEndian.PutUint16(attrHdr[0:2], attrErrorCode)
-				binary.BigEndian.PutUint16(attrHdr[2:4], uint16(len(attrVal)))
-				body := append(attrHdr, attrVal...)
-				binary.BigEndian.PutUint16(resp[0:2], stunMsgAllocateError)
-				binary.BigEndian.PutUint16(resp[2:4], uint16(len(body)))
-				binary.BigEndian.PutUint32(resp[4:8], stunMagicCookie)
-				copy(resp[8:20], txID[:])
-				resp = append(resp, body...)
-			}
-			_, _ = pc.WriteTo(resp, addr)
-		}
-	}()
+	s := newFakeUDPServer(t)
+	s.handle(stunMsgBindingRequest, bindingOK(netip.MustParseAddrPort("203.0.113.42:54321")))
+	// 401 without REALM/NONCE: fine as a no-credentials challenge, malformed for an auth retry.
+	s.handle(stunMsgAllocateRequest, func(r fakeRequest) []fakeReply { return allocErrorFor(r, 401, "Unauthorized") })
 
 	res := Check(context.Background(), Options{
-		URL:          "turn:" + pc.LocalAddr().String(),
+		URL:          "turn:" + s.addr(),
 		Timeout:      2 * time.Second,
 		AllowPrivate: true,
 		Region:       "local-test",
@@ -118,20 +66,25 @@ func TestCheckAgainstMockSTUNAndTURN(t *testing.T) {
 	if res.Status != probe.StatusHealthy {
 		t.Fatalf("expected healthy, got %s (%s): %+v", res.Status, res.Summary, res.Steps)
 	}
+	if res.Coverage != probe.CoverageReachability {
+		t.Errorf("401 without creds: coverage = %q, want reachability", res.Coverage)
+	}
+	if res.DurationMs < res.TotalRTTMs {
+		t.Errorf("duration %d < binding rtt %d", res.DurationMs, res.TotalRTTMs)
+	}
 	if res.MappedIP != "203.0.113.42:54321" {
 		t.Errorf("unexpected mapped IP: %q", res.MappedIP)
 	}
 
-	// Passing creds when challenge lacks REALM/NONCE returns WARN
 	resCreds := Check(context.Background(), Options{
-		URL:          "turn:" + pc.LocalAddr().String(),
+		URL:          "turn:" + s.addr(),
 		Username:     "user",
 		Credential:   "wrong-pass",
 		Timeout:      2 * time.Second,
 		AllowPrivate: true,
 	})
-	if resCreds.Status != probe.StatusWarn {
-		t.Fatalf("expected warn when 401 lacks REALM/NONCE, got %s", resCreds.Status)
+	if resCreds.Status != probe.StatusDown || resCreds.Coverage != probe.CoverageReachability {
+		t.Fatalf("401 lacking REALM/NONCE with creds: got %s/%s, want down/reachability", resCreds.Status, resCreds.Coverage)
 	}
 }
 
@@ -143,7 +96,7 @@ func TestParseSTUNMessageBoundaries(t *testing.T) {
 		t.Error("expected error on short STUN packet")
 	}
 
-	pkt, realTx := buildSTUNRequest(stunMsgBindingResponse, nil)
+	pkt, realTx := buildRequest(stunMsgBindingResponse, nil, nil)
 	if _, _, err := parseSTUNMessage(pkt, tx); err == nil {
 		t.Error("expected error on mismatched transaction ID")
 	}
@@ -186,107 +139,39 @@ func TestAuthenticatedTURNAllocate(t *testing.T) {
 		wantRealm = "relayprobe.test"
 		wantNonce = "nonce123"
 	)
-
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pc.Close()
-
-	buildAttr := func(typ uint16, val []byte) []byte {
-		pad := (4 - (len(val) % 4)) % 4
-		out := make([]byte, 4+len(val)+pad)
-		binary.BigEndian.PutUint16(out[0:2], typ)
-		binary.BigEndian.PutUint16(out[2:4], uint16(len(val)))
-		copy(out[4:], val)
-		return out
-	}
-	buildResp := func(msgType uint16, txID [12]byte, body []byte) []byte {
-		pkt := make([]byte, 20+len(body))
-		binary.BigEndian.PutUint16(pkt[0:2], msgType)
-		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(body)))
-		binary.BigEndian.PutUint32(pkt[4:8], stunMagicCookie)
-		copy(pkt[8:20], txID[:])
-		copy(pkt[20:], body)
-		return pkt
-	}
-	verifyMI := func(pkt []byte, gotMI []byte) bool {
-		if len(gotMI) != 20 || len(pkt) < 20+24 {
+	// verifyMI checks MESSAGE-INTEGRITY independently of buildRequest: HMAC-SHA1
+	// over the message up to MI, key MD5(user:realm:pass).
+	verifyMI := func(pkt []byte) bool {
+		if len(pkt) < 20+24 || binary.BigEndian.Uint16(pkt[len(pkt)-24:]) != attrMessageIntegrity {
 			return false
 		}
-		signed := pkt[:len(pkt)-24]
 		key := md5.Sum([]byte(wantUser + ":" + wantRealm + ":" + wantPass))
 		mac := hmac.New(sha1.New, key[:])
-		mac.Write(signed)
-		return bytes.Equal(mac.Sum(nil), gotMI)
+		mac.Write(pkt[:len(pkt)-24])
+		return bytes.Equal(mac.Sum(nil), pkt[len(pkt)-20:])
 	}
-
-	go func() {
-		buf := make([]byte, 1500)
-		for {
-			n, addr, err := pc.ReadFrom(buf)
-			if err != nil || n < 20 {
-				return
-			}
-			pkt := buf[:n]
-			msgType := binary.BigEndian.Uint16(pkt[0:2])
-			var txID [12]byte
-			copy(txID[:], pkt[8:20])
-
-			switch msgType {
-			case stunMsgBindingRequest:
-				var body []byte
-				val := make([]byte, 8)
-				val[1] = 0x01
-				binary.BigEndian.PutUint16(val[2:4], 54321^uint16(stunMagicCookie>>16))
-				var c [4]byte
-				binary.BigEndian.PutUint32(c[:], stunMagicCookie)
-				ip := [4]byte{203, 0, 113, 42}
-				for i := 0; i < 4; i++ {
-					val[4+i] = ip[i] ^ c[i]
-				}
-				body = append(body, buildAttr(attrXORMappedAddress, val)...)
-				_, _ = pc.WriteTo(buildResp(stunMsgBindingResponse, txID, body), addr)
-
-			case stunMsgAllocateRequest:
-				_, attrs, pErr := parseSTUNMessage(pkt, txID)
-				if pErr != nil {
-					continue
-				}
-				mi, hasMI := attrs[attrMessageIntegrity]
-				if !hasMI {
-					var body []byte
-					body = append(body, buildAttr(attrErrorCode, append([]byte{0, 0, 4, 1}, []byte("Unauthorized")...))...)
-					body = append(body, buildAttr(attrRealm, []byte(wantRealm))...)
-					body = append(body, buildAttr(attrNonce, []byte(wantNonce))...)
-					_, _ = pc.WriteTo(buildResp(stunMsgAllocateError, txID, body), addr)
-					continue
-				}
-
-				if string(attrs[attrUsername]) == wantUser &&
-					string(attrs[attrRealm]) == wantRealm &&
-					string(attrs[attrNonce]) == wantNonce &&
-					verifyMI(pkt, mi) {
-					val := make([]byte, 8)
-					val[1] = 0x01
-					binary.BigEndian.PutUint16(val[2:4], 49152^uint16(stunMagicCookie>>16))
-					var c [4]byte
-					binary.BigEndian.PutUint32(c[:], stunMagicCookie)
-					relay := [4]byte{198, 51, 100, 7}
-					for i := 0; i < 4; i++ {
-						val[4+i] = relay[i] ^ c[i]
-					}
-					_, _ = pc.WriteTo(buildResp(stunMsgAllocateSuccess, txID, buildAttr(attrXORRelayedAddress, val)), addr)
-				} else {
-					body := buildAttr(attrErrorCode, append([]byte{0, 0, 4, 3}, []byte("Forbidden")...))
-					_, _ = pc.WriteTo(buildResp(stunMsgAllocateError, txID, body), addr)
-				}
-			}
+	s := newFakeUDPServer(t)
+	f := newFakeRelay(t, s, "127.0.0.1:0")
+	s.handle(stunMsgAllocateRequest, func(r fakeRequest) []fakeReply {
+		if _, ok := r.Attrs[attrMessageIntegrity]; !ok {
+			return allocErrorFor(r, 401, "Unauthorized",
+				stunAttr{typ: attrRealm, val: []byte(wantRealm)}, stunAttr{typ: attrNonce, val: []byte(wantNonce)})
 		}
-	}()
+		if string(r.Attrs[attrUsername]) == wantUser && string(r.Attrs[attrRealm]) == wantRealm &&
+			string(r.Attrs[attrNonce]) == wantNonce && verifyMI(r.Raw) {
+			return f.allocated(r)
+		}
+		return allocErrorFor(r, 403, "Forbidden")
+	})
+	s.handle(stunMsgCreatePermRequest, func(r fakeRequest) []fakeReply {
+		if !verifyMI(r.Raw) {
+			return []fakeReply{{Data: stunMsg(stunMsgCreatePermError, r.TxID, errorCodeAttr(401, "Unauthorized"))}}
+		}
+		return f.permit(r)
+	})
 
 	okRes := Check(context.Background(), Options{
-		URL:          "turn:" + pc.LocalAddr().String(),
+		URL:          "turn:" + s.addr(),
 		Username:     wantUser,
 		Credential:   wantPass,
 		Timeout:      2 * time.Second,
@@ -295,12 +180,19 @@ func TestAuthenticatedTURNAllocate(t *testing.T) {
 	if okRes.Status != probe.StatusHealthy {
 		t.Fatalf("expected healthy for valid creds, got %s (%s): %+v", okRes.Status, okRes.Summary, okRes.Steps)
 	}
-	if okRes.RelayIP != "198.51.100.7:49152" {
-		t.Fatalf("expected relay IP 198.51.100.7:49152, got %q", okRes.RelayIP)
+	if okRes.Coverage != probe.CoverageRelay || okRes.RelayRTTMs == nil {
+		t.Errorf("authed allocate + relay loop: coverage = %q, rtt %v; want relay", okRes.Coverage, okRes.RelayRTTMs)
+	}
+	if okRes.RelayIP != f.relayed().String() {
+		t.Fatalf("expected relay IP %s, got %q", f.relayed(), okRes.RelayIP)
+	}
+	refs := s.requests(stunMsgRefreshRequest)
+	if len(refs) != 1 || !verifyMI(refs[0].Raw) {
+		t.Errorf("expected one authenticated Refresh, got %d", len(refs))
 	}
 
 	badRes := Check(context.Background(), Options{
-		URL:          "turn:" + pc.LocalAddr().String(),
+		URL:          "turn:" + s.addr(),
 		Username:     wantUser,
 		Credential:   "wrong-password",
 		Timeout:      2 * time.Second,

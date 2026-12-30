@@ -8,12 +8,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"strconv"
 	"strings"
-	"time"
 )
 
 const (
@@ -23,6 +21,16 @@ const (
 	stunMsgAllocateRequest uint16 = 0x0003
 	stunMsgAllocateSuccess uint16 = 0x0103
 	stunMsgAllocateError   uint16 = 0x0113
+
+	stunMsgRefreshRequest    uint16 = 0x0004
+	stunMsgRefreshSuccess    uint16 = 0x0104
+	stunMsgRefreshError      uint16 = 0x0114
+	stunMsgCreatePermRequest uint16 = 0x0008
+	stunMsgCreatePermSuccess uint16 = 0x0108
+	stunMsgCreatePermError   uint16 = 0x0118
+	stunMsgSendIndication    uint16 = 0x0016
+	stunMsgDataIndication    uint16 = 0x0017
+
 	attrMappedAddress      uint16 = 0x0001
 	attrUsername           uint16 = 0x0006
 	attrMessageIntegrity   uint16 = 0x0008
@@ -32,6 +40,13 @@ const (
 	attrRequestedTransport uint16 = 0x0019
 	attrXORMappedAddress   uint16 = 0x0020
 	attrXORRelayedAddress  uint16 = 0x0016
+
+	attrLifetime               uint16 = 0x000D
+	attrXORPeerAddress         uint16 = 0x0012
+	attrData                   uint16 = 0x0013
+	attrRequestedAddressFamily uint16 = 0x0017
+	attrUnknownAttributes      uint16 = 0x000A
+	attrAlternateServer        uint16 = 0x8023
 )
 
 // ParsedURL represents a parsed stun:/stuns:/turn:/turns: URI.
@@ -121,22 +136,30 @@ type stunAttr struct {
 	val []byte
 }
 
-func buildSTUNRequest(msgType uint16, attrs []stunAttr) ([]byte, [12]byte) {
+// creds are long-term credentials plus the server's REALM/NONCE challenge.
+type creds struct {
+	username, password, realm, nonce string
+}
+
+// buildRequest builds a STUN message with a random transaction ID. When c is
+// non-nil it appends USERNAME, REALM, NONCE and a long-term-credential
+// MESSAGE-INTEGRITY (key = MD5(username:realm:password)).
+func buildRequest(msgType uint16, attrs []stunAttr, c *creds) ([]byte, [12]byte) {
 	var txID [12]byte
 	_, _ = rand.Read(txID[:])
+	return buildRequestTx(msgType, attrs, c, txID), txID
+}
 
-	var body []byte
-	for _, a := range attrs {
-		pad := (4 - (len(a.val) % 4)) % 4
-		hdr := make([]byte, 4)
-		binary.BigEndian.PutUint16(hdr[0:2], a.typ)
-		binary.BigEndian.PutUint16(hdr[2:4], uint16(len(a.val)))
-		body = append(body, hdr...)
-		body = append(body, a.val...)
-		if pad > 0 {
-			body = append(body, make([]byte, pad)...)
-		}
+// buildRequestTx is buildRequest with a caller-chosen transaction ID.
+func buildRequestTx(msgType uint16, attrs []stunAttr, c *creds, txID [12]byte) []byte {
+	if c != nil {
+		attrs = append(attrs[:len(attrs):len(attrs)],
+			stunAttr{typ: attrUsername, val: []byte(c.username)},
+			stunAttr{typ: attrRealm, val: []byte(c.realm)},
+			stunAttr{typ: attrNonce, val: []byte(c.nonce)},
+		)
 	}
+	body := encodeAttrs(attrs)
 
 	pkt := make([]byte, 20+len(body))
 	binary.BigEndian.PutUint16(pkt[0:2], msgType)
@@ -144,112 +167,88 @@ func buildSTUNRequest(msgType uint16, attrs []stunAttr) ([]byte, [12]byte) {
 	binary.BigEndian.PutUint32(pkt[4:8], stunMagicCookie)
 	copy(pkt[8:20], txID[:])
 	copy(pkt[20:], body)
-	return pkt, txID
-}
-
-// buildAuthenticatedTURNAllocate builds an RFC 5766 Allocate request signed
-// with long-term credential HMAC-SHA1 MESSAGE-INTEGRITY (key = MD5(user:realm:pass)).
-func buildAuthenticatedTURNAllocate(username, password, realm, nonce string) ([]byte, [12]byte) {
-	attrs := []stunAttr{
-		{typ: attrRequestedTransport, val: []byte{17, 0, 0, 0}},
-		{typ: attrUsername, val: []byte(username)},
-		{typ: attrRealm, val: []byte(realm)},
-		{typ: attrNonce, val: []byte(nonce)},
+	if c == nil {
+		return pkt
 	}
-	base, txID := buildSTUNRequest(stunMsgAllocateRequest, attrs)
 
-	// Per RFC 5389 §15.4, length header covers up to and including MESSAGE-INTEGRITY (24 bytes).
-	lenWithMI := uint16(len(base) - 20 + 24)
-	signed := make([]byte, len(base))
-	copy(signed, base)
-	binary.BigEndian.PutUint16(signed[2:4], lenWithMI)
-
-	key := md5.Sum([]byte(username + ":" + realm + ":" + password))
+	// RFC 8489 §14.5: the HMAC covers the message up to (excluding) the
+	// MESSAGE-INTEGRITY attribute, with the header length already adjusted
+	// to include it (24 bytes). No FINGERPRINT follows.
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(len(body)+24))
+	key := md5.Sum([]byte(c.username + ":" + c.realm + ":" + c.password))
 	mac := hmac.New(sha1.New, key[:])
-	mac.Write(signed)
-	sum := mac.Sum(nil)
-
-	mi := make([]byte, 24)
-	binary.BigEndian.PutUint16(mi[0:2], attrMessageIntegrity)
-	binary.BigEndian.PutUint16(mi[2:4], 20)
-	copy(mi[4:24], sum)
-	return append(signed, mi...), txID
+	mac.Write(pkt)
+	return append(pkt, encodeAttrs([]stunAttr{{typ: attrMessageIntegrity, val: mac.Sum(nil)}})...)
 }
 
-func roundTrip(conn net.Conn, isUDP bool, req []byte, deadline time.Time) ([]byte, error) {
-	if isUDP {
-		// RFC 8489 lightweight retransmission: up to 3 attempts within context/conn deadline.
-		buf := make([]byte, 1500)
-		var lastErr error
-		backoff := 400 * time.Millisecond
-		for attempt := 0; attempt < 3; attempt++ {
-			if !deadline.IsZero() && !time.Now().Before(deadline) {
-				if lastErr != nil {
-					return nil, lastErr
-				}
-				return nil, fmt.Errorf("i/o timeout")
-			}
-			if _, err := conn.Write(req); err != nil {
-				return nil, err
-			}
-			readDeadline := time.Now().Add(backoff)
-			if !deadline.IsZero() && readDeadline.After(deadline) {
-				readDeadline = deadline
-			}
-			_ = conn.SetReadDeadline(readDeadline)
-			n, err := conn.Read(buf)
-			if err == nil {
-				return buf[:n], nil
-			}
-			lastErr = err
-			if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
-				return nil, err
-			}
-			backoff *= 2
-		}
-		return nil, lastErr
-	}
-	if _, err := conn.Write(req); err != nil {
-		return nil, err
-	}
-	hdr := make([]byte, 20)
-	if _, err := io.ReadFull(conn, hdr); err != nil {
-		return nil, err
-	}
-	bodyLen := int(binary.BigEndian.Uint16(hdr[2:4]))
-	if bodyLen > 8192 {
-		return nil, fmt.Errorf("STUN body too large (%d bytes)", bodyLen)
-	}
-	out := make([]byte, 20+bodyLen)
-	copy(out[:20], hdr)
-	if bodyLen > 0 {
-		if _, err := io.ReadFull(conn, out[20:]); err != nil {
-			return nil, err
+func encodeAttrs(attrs []stunAttr) []byte {
+	var body []byte
+	for _, a := range attrs {
+		var hdr [4]byte
+		binary.BigEndian.PutUint16(hdr[0:2], a.typ)
+		binary.BigEndian.PutUint16(hdr[2:4], uint16(len(a.val)))
+		body = append(body, hdr[:]...)
+		body = append(body, a.val...)
+		if pad := (4 - len(a.val)%4) % 4; pad > 0 {
+			body = append(body, make([]byte, pad)...)
 		}
 	}
-	return out, nil
+	return body
 }
 
+// encodeXORAddress encodes ap as an XOR-*-ADDRESS attribute value (RFC 8489
+// §14.2). IPv4-mapped IPv6 addresses are encoded as IPv4.
+func encodeXORAddress(ap netip.AddrPort, txID [12]byte) []byte {
+	ip := ap.Addr().Unmap()
+	var mask [16]byte
+	binary.BigEndian.PutUint32(mask[0:4], stunMagicCookie)
+	copy(mask[4:16], txID[:])
+
+	raw := ip.AsSlice()
+	v := make([]byte, 4+len(raw))
+	v[1] = 0x01
+	if ip.Is6() {
+		v[1] = 0x02
+	}
+	binary.BigEndian.PutUint16(v[2:4], ap.Port()^uint16(stunMagicCookie>>16))
+	for i, b := range raw {
+		v[4+i] = b ^ mask[i]
+	}
+	return v
+}
+
+// parseSTUNMessage parses pkt and checks that its transaction ID is wantTx.
 func parseSTUNMessage(pkt []byte, wantTx [12]byte) (uint16, map[uint16][]byte, error) {
-	if len(pkt) < 20 {
-		return 0, nil, errors.New("STUN packet too short")
+	msgType, gotTx, attrs, err := parseSTUN(pkt)
+	if err != nil {
+		return 0, nil, err
 	}
-	msgType := binary.BigEndian.Uint16(pkt[0:2])
-	msgLen := int(binary.BigEndian.Uint16(pkt[2:4]))
-	cookie := binary.BigEndian.Uint32(pkt[4:8])
-	if cookie != stunMagicCookie {
-		return 0, nil, errors.New("invalid STUN magic cookie")
-	}
-	var gotTx [12]byte
-	copy(gotTx[:], pkt[8:20])
 	if gotTx != wantTx {
 		return 0, nil, errors.New("STUN transaction ID mismatch")
 	}
+	return msgType, attrs, nil
+}
+
+// parseSTUN parses a STUN message without matching its transaction ID.
+// Attribute values alias pkt.
+func parseSTUN(pkt []byte) (msgType uint16, txID [12]byte, attrs map[uint16][]byte, err error) {
+	if len(pkt) < 20 {
+		return 0, txID, nil, errors.New("STUN packet too short")
+	}
+	if pkt[0]&0xC0 != 0 {
+		return 0, txID, nil, errors.New("not a STUN message")
+	}
+	msgType = binary.BigEndian.Uint16(pkt[0:2])
+	msgLen := int(binary.BigEndian.Uint16(pkt[2:4]))
+	if binary.BigEndian.Uint32(pkt[4:8]) != stunMagicCookie {
+		return 0, txID, nil, errors.New("invalid STUN magic cookie")
+	}
+	copy(txID[:], pkt[8:20])
 	if 20+msgLen > len(pkt) {
-		return 0, nil, errors.New("truncated STUN payload")
+		return 0, txID, nil, errors.New("truncated STUN payload")
 	}
 
-	attrs := make(map[uint16][]byte)
+	attrs = make(map[uint16][]byte)
 	pos := 20
 	end := 20 + msgLen
 	for pos+4 <= end {
@@ -265,7 +264,7 @@ func parseSTUNMessage(pkt []byte, wantTx [12]byte) (uint16, map[uint16][]byte, e
 			pos += 4 - rem
 		}
 	}
-	return msgType, attrs, nil
+	return msgType, txID, attrs, nil
 }
 
 func parseMappedIP(attrs map[uint16][]byte, txID [12]byte) (string, bool) {
@@ -292,33 +291,53 @@ func parseMappedIP(attrs map[uint16][]byte, txID [12]byte) (string, bool) {
 }
 
 func parseXORAddress(v []byte, txID [12]byte) (string, bool) {
-	if len(v) < 8 {
+	ap, ok := parseXORAddrPort(v, txID)
+	if !ok {
 		return "", false
 	}
-	family := v[1]
-	port := binary.BigEndian.Uint16(v[2:4]) ^ uint16(stunMagicCookie>>16)
-	if family == 0x01 {
-		var ip [4]byte
-		var c [4]byte
-		binary.BigEndian.PutUint32(c[:], stunMagicCookie)
-		for i := 0; i < 4; i++ {
-			ip[i] = v[4+i] ^ c[i]
-		}
-		addr := netip.AddrFrom4(ip)
-		return net.JoinHostPort(addr.String(), strconv.Itoa(int(port))), true
+	return ap.String(), true
+}
+
+// parseXORAddrPort decodes an XOR-*-ADDRESS attribute value (RFC 8489 §14.2).
+func parseXORAddrPort(v []byte, txID [12]byte) (netip.AddrPort, bool) {
+	if len(v) < 8 {
+		return netip.AddrPort{}, false
 	}
-	if family == 0x02 && len(v) >= 20 {
-		var ip [16]byte
-		var mask [16]byte
-		binary.BigEndian.PutUint32(mask[0:4], stunMagicCookie)
-		copy(mask[4:16], txID[:])
-		for i := 0; i < 16; i++ {
+	var mask [16]byte
+	binary.BigEndian.PutUint32(mask[0:4], stunMagicCookie)
+	copy(mask[4:16], txID[:])
+	port := binary.BigEndian.Uint16(v[2:4]) ^ uint16(stunMagicCookie>>16)
+	switch {
+	case v[1] == 0x01:
+		var ip [4]byte
+		for i := range ip {
 			ip[i] = v[4+i] ^ mask[i]
 		}
-		addr := netip.AddrFrom16(ip)
-		return net.JoinHostPort(addr.String(), strconv.Itoa(int(port))), true
+		return netip.AddrPortFrom(netip.AddrFrom4(ip), port), true
+	case v[1] == 0x02 && len(v) >= 20:
+		var ip [16]byte
+		for i := range ip {
+			ip[i] = v[4+i] ^ mask[i]
+		}
+		return netip.AddrPortFrom(netip.AddrFrom16(ip), port), true
 	}
-	return "", false
+	return netip.AddrPort{}, false
+}
+
+// parseAddrPort decodes a plain MAPPED-ADDRESS-format attribute value, as
+// used by ALTERNATE-SERVER (RFC 8489 §14.1, §14.15).
+func parseAddrPort(v []byte) (netip.AddrPort, bool) {
+	if len(v) < 8 {
+		return netip.AddrPort{}, false
+	}
+	port := binary.BigEndian.Uint16(v[2:4])
+	switch {
+	case v[1] == 0x01:
+		return netip.AddrPortFrom(netip.AddrFrom4([4]byte(v[4:8])), port), true
+	case v[1] == 0x02 && len(v) >= 20:
+		return netip.AddrPortFrom(netip.AddrFrom16([16]byte(v[4:20])), port), true
+	}
+	return netip.AddrPort{}, false
 }
 
 func parseErrorCode(v []byte) (int, string) {

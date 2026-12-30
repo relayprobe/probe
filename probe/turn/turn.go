@@ -2,14 +2,17 @@ package turn
 
 import (
 	"context"
-	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
-	"strconv"
+	"net/netip"
 	"strings"
 	"time"
 
 	"github.com/relayprobe/probe/probe"
+	"github.com/relayprobe/probe/probe/internal/multiaddr"
+	"github.com/relayprobe/probe/probe/internal/tlsinfo"
 	"github.com/relayprobe/probe/probe/netguard"
 )
 
@@ -22,10 +25,22 @@ type Options struct {
 	AllowPrivate bool
 	Region       string
 	ProbeIP      string
+	// TrustPeerNetwork declares that the probe host has unrestricted UDP
+	// (public IP or 1:1 NAT, no egress filtering): a relay round-trip that
+	// fails is then the relay's fault (down), not inconclusive.
+	TrustPeerNetwork bool
+	// Resolver resolves the target host; nil uses net.DefaultResolver.
+	Resolver netguard.Resolver
 }
 
 // Check runs a live STUN Binding check and, for turn:/turns: URLs, a lightweight
 // TURN Allocate probe (using zero stored credentials on public checks).
+//
+// Every resolved address (IPv4 first, at most maxProbedAddrs; IPv6 skipped
+// without a route) is probed concurrently: Binding and an unauthenticated
+// Allocate. The authenticated Allocate, relay test and redirect run only on
+// the primary — the first address in order that passed — so a check makes at
+// most one authenticated allocation (spec "Addresses").
 func Check(ctx context.Context, opts Options) probe.CheckResult {
 	start := time.Now()
 	if opts.Timeout <= 0 {
@@ -36,6 +51,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 
 	res := probe.CheckResult{
 		Kind:      "turn",
+		Coverage:  probe.CoverageReachability,
 		Target:    strings.TrimSpace(opts.URL),
 		Region:    opts.Region,
 		ProbeIP:   opts.ProbeIP,
@@ -47,11 +63,12 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		res.Status = probe.StatusDown
 		res.Summary = err.Error()
 		res.Steps = []probe.StepResult{{Name: "Parse URL", Status: probe.StatusDown, Message: err.Error()}}
-		res.TotalRTTMs = time.Since(start).Milliseconds()
+		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
+	isTurn := parsed.Scheme == "turn" || parsed.Scheme == "turns"
 	res.Kind = "stun"
-	if parsed.Scheme == "turn" || parsed.Scheme == "turns" {
+	if isTurn {
 		res.Kind = "turn"
 	}
 	res.Transport = strings.ToUpper(parsed.Transport)
@@ -63,216 +80,176 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 
 	// Step 1: DNS + SSRF guard
 	dnsStart := time.Now()
-	addr, err := netguard.ResolvePublicIP(ctx, parsed.Host, nil, opts.AllowPrivate)
+	resolved, err := netguard.ResolvePublicIPs(ctx, parsed.Host, opts.Resolver, opts.AllowPrivate)
 	dnsRTT := time.Since(dnsStart).Milliseconds()
 	if err != nil {
 		res.Status = probe.StatusDown
 		res.Summary = err.Error()
 		res.Steps = []probe.StepResult{{Name: "DNS & Safety", Status: probe.StatusDown, Message: err.Error(), RTTMs: dnsRTT}}
-		res.TotalRTTMs = time.Since(start).Milliseconds()
+		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
-	res.ResolvedIP = addr.String()
-	res.Steps = append(res.Steps, probe.StepResult{
-		Name:    "DNS Resolution",
-		Status:  probe.StatusHealthy,
-		Code:    "OK",
-		Message: fmt.Sprintf("Resolved to %s", addr.String()),
-		RTTMs:   dnsRTT,
-	})
+	resolved, probed, skipped := multiaddr.Split(resolved, routeAvailable)
+	dnsStep := probe.StepResult{Name: "DNS Resolution", Status: probe.StatusHealthy, Code: "OK",
+		Message: "Resolved to " + multiaddr.Join(resolved), RTTMs: dnsRTT}
+	skipNote := multiaddr.SkipNote(skipped)
+	if skipNote != "" {
+		dnsStep.Message += "; " + skipNote
+	}
+	if len(probed) == 0 {
+		// AAAA-only target seen from an IPv4-only probe: nothing was tested,
+		// which is neither the server's failure (down) nor a pass (healthy).
+		res.ResolvedIP = resolved[0].String()
+		res.Status = probe.StatusUnknown
+		res.Coverage = "" // nothing was tested: claim no coverage
+		res.Summary = fmt.Sprintf("%s: %s", res.Target, skipNote)
+		res.Steps = []probe.StepResult{dnsStep}
+		res.Addresses = multiaddr.SkippedResults(skipped)
+		res.DurationMs = time.Since(start).Milliseconds()
+		return res
+	}
 
-	dialAddr := net.JoinHostPort(addr.String(), strconv.Itoa(parsed.Port))
-	conn, tlsStep, tlsDays, err := dialTransport(ctx, parsed, dialAddr, opts.Timeout)
-	if err != nil {
-		res.Status = probe.StatusDown
-		res.Summary = fmt.Sprintf("%s %d unreachable — check certificate, firewall, or allowlist", strings.ToUpper(parsed.Transport), parsed.Port)
-		if tlsStep != nil {
-			res.Steps = append(res.Steps, *tlsStep)
-		} else {
-			res.Steps = append(res.Steps, probe.StepResult{Name: "Connect", Status: probe.StatusDown, Message: err.Error()})
+	probes, primary := probeAddrs(ctx, probed, parsed, opts, isTurn)
+	defer func() {
+		for _, p := range probes {
+			if p.conn != nil {
+				_ = p.conn.Close()
+			}
 		}
-		res.TotalRTTMs = time.Since(start).Milliseconds()
-		return res
-	}
-	defer conn.Close()
-	if tlsStep != nil {
-		res.Steps = append(res.Steps, *tlsStep)
-		res.TLSDays = tlsDays
-	}
-	deadline, hasDeadline := ctx.Deadline()
-	if hasDeadline {
-		_ = conn.SetDeadline(deadline)
-	}
+	}()
 
-	// Step 3: STUN Binding Request
-	bindStart := time.Now()
-	req, txID := buildSTUNRequest(stunMsgBindingRequest, nil)
-	resp, err := roundTrip(conn, parsed.Transport == "udp", req, deadline)
-	bindRTT := time.Since(bindStart).Milliseconds()
-	if err != nil {
-		res.Status = probe.StatusDown
-		res.Summary = fmt.Sprintf("STUN Binding failed over %s — check port %d", strings.ToUpper(parsed.Transport), parsed.Port)
-		res.Steps = append(res.Steps, probe.StepResult{Name: "STUN Binding", Status: probe.StatusDown, Message: err.Error(), RTTMs: bindRTT})
-		res.TotalRTTMs = time.Since(start).Milliseconds()
-		return res
+	top := primary
+	if top < 0 {
+		top = 0 // all failed: describe the first
 	}
-	msgType, attrs, err := parseSTUNMessage(resp, txID)
-	if err != nil || msgType != stunMsgBindingResponse {
-		detail := "unexpected STUN response"
-		if err != nil {
-			detail = err.Error()
-		}
-		res.Status = probe.StatusDown
-		res.Summary = "Invalid STUN response from target"
-		res.Steps = append(res.Steps, probe.StepResult{Name: "STUN Binding", Status: probe.StatusDown, Message: detail, RTTMs: bindRTT})
-		res.TotalRTTMs = time.Since(start).Milliseconds()
-		return res
+	tp := probes[top]
+	res.ResolvedIP = tp.addr.String()
+	res.Steps = append([]probe.StepResult{dnsStep}, tp.allSteps()...)
+	res.TLSDays = tp.tlsDays
+	res.MappedIP = tp.mapped
+	res.TotalRTTMs = tp.bindRTT
+	res.Coverage = tp.out.cov
+	res.RelayIP = tp.out.relayIP
+	res.RelayRTTMs = tp.out.relayRTT
+	st, summary := tp.verdict(res.Target, res.Transport, time.Since(start))
+	outs := make([]multiaddr.Outcome, len(probes))
+	for i, p := range probes {
+		outs[i] = multiaddr.Outcome{IP: p.addr.String(), Status: p.status(), Message: p.addrMessage(i == primary)}
 	}
-
-	if mapped, ok := parseMappedIP(attrs, txID); ok {
-		res.MappedIP = mapped
-	}
-	bindMsg := "Server responded to STUN Binding Request"
-	if res.MappedIP != "" {
-		bindMsg = fmt.Sprintf("Mapped probe address: %s", res.MappedIP)
-	}
-	res.Steps = append(res.Steps, probe.StepResult{Name: "STUN Binding", Status: probe.StatusHealthy, Code: "200 OK", Message: bindMsg, RTTMs: bindRTT})
-
-	// Step 4: TURN Allocate probe (for turn:/turns: endpoints)
-	if parsed.Scheme == "turn" || parsed.Scheme == "turns" {
-		step, relay := probeTURNAllocate(conn, parsed.Transport == "udp", opts.Username, opts.Credential, deadline)
-		if relay != "" {
-			res.RelayIP = relay
-		}
-		res.Steps = append(res.Steps, step)
-	}
-
-	res.Status = overallStatus(res.Steps)
-	switch res.Status {
-	case probe.StatusHealthy:
-		res.Summary = fmt.Sprintf("%s reachable via %s (%d ms)", res.Target, res.Transport, time.Since(start).Milliseconds())
-	case probe.StatusWarn:
-		res.Summary = fmt.Sprintf("%s reachable with warnings — review checks below", res.Target)
-	default:
-		res.Summary = fmt.Sprintf("%s unreachable via %s", res.Target, res.Transport)
-	}
-	res.TotalRTTMs = time.Since(start).Milliseconds()
+	res.Status, res.Summary, res.Addresses = multiaddr.Aggregate(res.Target, outs, primary,
+		multiaddr.Primary{Status: st, Summary: summary, WarnReason: tp.warnReason(), Note: tp.out.note}, skipped)
+	res.DurationMs = time.Since(start).Milliseconds()
 	return res
 }
+
+// tlsRootCAs overrides the system roots for TLS dials; nil (the default) uses
+// the system pool. Tests set it.
+var tlsRootCAs *x509.CertPool
 
 func dialTransport(ctx context.Context, parsed ParsedURL, dialAddr string, timeout time.Duration) (net.Conn, *probe.StepResult, *int, error) {
 	d := &net.Dialer{Timeout: timeout}
 	if parsed.Transport == "tls" {
 		tlsStart := time.Now()
-		tlsCfg := &tls.Config{ServerName: parsed.Host, MinVersion: tls.VersionTLS12}
-		tlsConn, err := (&tls.Dialer{NetDialer: d, Config: tlsCfg}).DialContext(ctx, "tcp", dialAddr)
+		tc, info, err := tlsinfo.Dial(ctx, d, dialAddr, []string{parsed.Host}, tlsRootCAs)
 		tlsRTT := time.Since(tlsStart).Milliseconds()
 		if err != nil {
-			step := &probe.StepResult{Name: "TLS Handshake", Status: probe.StatusDown, Message: err.Error(), RTTMs: tlsRTT}
+			if info.VerifyErr != nil {
+				step := tlsinfo.Step(info, tlsRTT)
+				return nil, &step, info.Days, err
+			}
+			step := &probe.StepResult{Name: "TLS Handshake", Status: probe.StatusDown, Message: probe.CleanText(err.Error(), maxTLSTextRunes), RTTMs: tlsRTT}
 			return nil, step, nil, err
 		}
-		var step *probe.StepResult
-		var daysPtr *int
-		if tc, ok := tlsConn.(*tls.Conn); ok {
-			state := tc.ConnectionState()
-			if len(state.PeerCertificates) > 0 {
-				cert := state.PeerCertificates[0]
-				days := int(time.Until(cert.NotAfter).Hours() / 24)
-				daysPtr = &days
-				st := probe.StatusHealthy
-				msg := fmt.Sprintf("Valid · expires in %d days (%s)", days, cert.Issuer.CommonName)
-				if days < 14 {
-					st = probe.StatusWarn
-					msg = fmt.Sprintf("Expiring soon · %d days left (%s)", days, cert.Issuer.CommonName)
-				}
-				step = &probe.StepResult{Name: "TLS Certificate", Status: st, Code: "VALID", Message: msg, RTTMs: tlsRTT}
-			}
-		}
-		return tlsConn, step, daysPtr, nil
+		step := tlsinfo.Step(info, tlsRTT)
+		return tc, &step, info.Days, nil
 	}
 	conn, err := d.DialContext(ctx, parsed.Transport, dialAddr)
 	return conn, nil, nil, err
 }
 
-func probeTURNAllocate(conn net.Conn, isUDP bool, username, credential string, deadline time.Time) (probe.StepResult, string) {
-	allocStart := time.Now()
-	allocReq, allocTxID := buildSTUNRequest(stunMsgAllocateRequest, []stunAttr{
-		{typ: attrRequestedTransport, val: []byte{17, 0, 0, 0}},
-	})
-	allocResp, err := roundTrip(conn, isUDP, allocReq, deadline)
-	allocRTT := time.Since(allocStart).Milliseconds()
-	if err != nil {
-		return probe.StepResult{Name: "TURN Allocate", Status: probe.StatusWarn, Message: err.Error(), RTTMs: allocRTT}, ""
-	}
-	aType, aAttrs, pErr := parseSTUNMessage(allocResp, allocTxID)
-	if pErr != nil {
-		return probe.StepResult{Name: "TURN Allocate", Status: probe.StatusWarn, Message: pErr.Error(), RTTMs: allocRTT}, ""
-	}
-	if aType == stunMsgAllocateSuccess {
-		relay, _ := parseXORAddress(aAttrs[attrXORRelayedAddress], allocTxID)
-		return probe.StepResult{Name: "TURN Allocate", Status: probe.StatusHealthy, Code: "OK", Message: fmt.Sprintf("Relay allocated (%s)", relay), RTTMs: allocRTT}, relay
-	}
-	if aType == stunMsgAllocateError {
-		code, reason := parseErrorCode(aAttrs[attrErrorCode])
-		if code == 401 {
-			if username == "" && credential == "" {
-				return probe.StepResult{
-					Name:    "TURN Allocate",
-					Status:  probe.StatusHealthy,
-					Code:    "401 AUTH",
-					Message: "401 Unauthorized challenge received — TURN auth is active and reachable",
-					RTTMs:   allocRTT,
-				}, ""
-			}
-			// Perform RFC 5766 authenticated Allocate retry with REALM + NONCE + HMAC-SHA1.
-			realm := string(aAttrs[attrRealm])
-			nonce := string(aAttrs[attrNonce])
-			if realm == "" || nonce == "" {
-				return probe.StepResult{
-					Name:    "TURN Allocate",
-					Status:  probe.StatusWarn,
-					Code:    "401 AUTH",
-					Message: "401 challenge missing REALM/NONCE — cannot complete credential check",
-					RTTMs:   allocRTT,
-				}, ""
-			}
-			authReq, authTxID := buildAuthenticatedTURNAllocate(username, credential, realm, nonce)
-			authResp, err := roundTrip(conn, isUDP, authReq, deadline)
-			totalRTT := time.Since(allocStart).Milliseconds()
-			if err != nil {
-				return probe.StepResult{Name: "TURN Allocate", Status: probe.StatusDown, Message: err.Error(), RTTMs: totalRTT}, ""
-			}
-			rType, rAttrs, rErr := parseSTUNMessage(authResp, authTxID)
-			if rErr != nil {
-				return probe.StepResult{Name: "TURN Allocate", Status: probe.StatusDown, Message: rErr.Error(), RTTMs: totalRTT}, ""
-			}
-			if rType == stunMsgAllocateSuccess {
-				relay, _ := parseXORAddress(rAttrs[attrXORRelayedAddress], authTxID)
-				return probe.StepResult{
-					Name:    "TURN Allocate",
-					Status:  probe.StatusHealthy,
-					Code:    "OK",
-					Message: fmt.Sprintf("Authenticated relay allocated (%s)", relay),
-					RTTMs:   totalRTT,
-				}, relay
-			}
-			rCode, rReason := parseErrorCode(rAttrs[attrErrorCode])
-			return probe.StepResult{
-				Name:    "TURN Allocate",
-				Status:  probe.StatusDown,
-				Code:    strconv.Itoa(rCode),
-				Message: fmt.Sprintf("TURN auth failed (%d: %s)", rCode, rReason),
-				RTTMs:   totalRTT,
-			}, ""
-		}
-		return probe.StepResult{Name: "TURN Allocate", Status: probe.StatusWarn, Code: strconv.Itoa(code), Message: fmt.Sprintf("TURN error %d: %s", code, reason), RTTMs: allocRTT}, ""
-	}
-	return probe.StepResult{Name: "TURN Allocate", Status: probe.StatusWarn, Message: "unexpected TURN response", RTTMs: allocRTT}, ""
+// allocationOutcome is what runAllocation adds to a check result.
+type allocationOutcome struct {
+	steps    []probe.StepResult
+	cov      probe.Coverage
+	relayIP  string
+	relayRTT *int64 // set when the relay round-trip looped
+	note     string // "redirected to X" when a redirect was followed
 }
 
+// runAllocation completes allocation o (the unauthenticated Allocate already
+// sent on tx) with credentials, follows one 300 Try Alternate on a new
+// connection, runs the relay round-trip when credentials were given, and
+// releases any allocation obtained. target is the address's IP and mapped
+// the probe's mapped IP from the Binding (invalid if unknown).
+func runAllocation(ctx context.Context, tx *txn, o openAllocation, target, mapped netip.Addr, parsed ParsedURL, opts Options) allocationOutcome {
+	var out allocationOutcome
+	var c *creds
+	if opts.Username != "" || opts.Credential != "" {
+		c = &creds{username: opts.Username, password: opts.Credential}
+	}
+	server := netip.AddrPortFrom(target, uint16(parsed.Port))
+	alloc, step, cov, alt := allocateAuth(tx, o, c)
+	out.steps = append(out.steps, step)
+	if alt != nil {
+		out.note = "redirected to " + alt.String()
+		altTx, altSteps := dialAlternate(ctx, parsed, target, *alt, opts)
+		out.steps = append(out.steps, altSteps...)
+		if altTx == nil {
+			out.cov = probe.CoverageReachability
+			return out
+		}
+		defer altTx.conn.Close()
+		tx = altTx
+		server = netip.AddrPortFrom(alt.Addr().WithZone("").Unmap(), alt.Port())
+		var again *netip.AddrPort
+		alloc, step, cov, again = allocate(tx, addrFamily(alt.Addr()), c)
+		if again != nil {
+			// Our one-redirect limit, not proof the service is broken: warn.
+			step.Status = probe.StatusWarn
+			step.Message = fmt.Sprintf("redirected twice; only one redirect is followed (the alternate pointed to %s)", again)
+		}
+		out.steps = append(out.steps, step)
+	}
+	out.cov = cov
+	if alloc == nil {
+		return out
+	}
+	if alloc.relayed.IsValid() {
+		out.relayIP = alloc.relayed.String()
+	}
+	// R7: with credentials, the relay test runs on whatever allocation was
+	// obtained — an open relay's unauthenticated one included.
+	if c != nil && alloc.relayed.IsValid() && step.Status != probe.StatusDown {
+		if parsed.Transport != "udp" {
+			server = netip.AddrPortFrom(server.Addr(), uint16(peerBindingStreamPort))
+		}
+		var relaySteps []probe.StepResult
+		relaySteps, out.cov, out.relayRTT, _ = relayRoundTrip(ctx, tx, alloc, target, server, mapped, opts)
+		out.steps = append(out.steps, relaySteps...)
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		tx.deadline = time.Now() // cancelled: the release gets only its own grace
+	}
+	out.steps = append(out.steps, release(tx, alloc))
+	return out
+}
+
+// addrFamily is the REQUESTED-ADDRESS-FAMILY value for a.
+func addrFamily(a netip.Addr) byte {
+	if a.Unmap().Is4() {
+		return 0x01
+	}
+	return 0x02
+}
+
+// overallStatus is the worst step status; the Release Allocation step is a
+// note and never changes the verdict.
 func overallStatus(steps []probe.StepResult) probe.Status {
 	hasWarn := false
 	for _, s := range steps {
+		if s.Name == stepRelease {
+			continue
+		}
 		if s.Status == probe.StatusDown {
 			return probe.StatusDown
 		}
