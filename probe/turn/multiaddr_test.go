@@ -214,11 +214,15 @@ func TestIPv6NoRouteSkipped(t *testing.T) {
 	t.Run("AAAA only", func(t *testing.T) {
 		stubRoute(t, false)
 		res := Check(context.Background(), multiOpts(3478, addrs("2001:db8::1")))
-		if res.Status == probe.StatusDown {
-			t.Fatalf("AAAA-only target without an IPv6 route graded down: %s", res.Summary)
+		if res.Status != probe.StatusUnknown {
+			t.Fatalf("AAAA-only target without an IPv6 route: status %s (%s), want unknown", res.Status, res.Summary)
 		}
 		if !strings.Contains(res.Summary, "IPv6 not tested") {
 			t.Errorf("summary %q lacks the IPv6 note", res.Summary)
+		}
+		want := []probe.AddressResult{{IP: "2001:db8::1", Status: probe.StatusUnknown, Message: "IPv6 not tested (no IPv6 route from this probe)"}}
+		if len(res.Addresses) != 1 || res.Addresses[0] != want[0] {
+			t.Errorf("addresses = %+v, want %+v", res.Addresses, want)
 		}
 	})
 
@@ -233,6 +237,11 @@ func TestIPv6NoRouteSkipped(t *testing.T) {
 		}
 		if !strings.Contains(res.Summary, "IPv6 not tested") {
 			t.Errorf("summary %q lacks the IPv6 note", res.Summary)
+		}
+		// Skipped addresses are listed (unknown) but never make the result warn.
+		if len(res.Addresses) != 2 || res.Addresses[0].IP != "127.0.0.1" || res.Addresses[0].Status != probe.StatusHealthy ||
+			res.Addresses[1].IP != "2001:db8::1" || res.Addresses[1].Status != probe.StatusUnknown {
+			t.Errorf("addresses = %+v", res.Addresses)
 		}
 	})
 
@@ -321,8 +330,78 @@ func TestPhase2SkippedWithoutBudget(t *testing.T) {
 			t.Error("authenticated Allocate sent with no budget left")
 		}
 	}
-	if !hasStep(res.Steps, stepAllocate, probe.StatusHealthy, "no time left") {
-		t.Errorf("steps lack the skipped note: %+v", res.Steps)
+	const want = "401 challenge received — auth active; relay test skipped: no time left after waiting on other addresses"
+	if st, ok := findStep(res.Steps, stepAllocate); !ok || st.Status != probe.StatusHealthy || st.Message != want {
+		t.Errorf("Allocate step = %+v, want message %q", st, want)
+	}
+
+	t.Run("open relay released via the single release path", func(t *testing.T) {
+		servers, port := fakeServersOnPort(t, "127.0.0.1", "127.0.0.2")
+		servers[0].handle(stunMsgBindingRequest, bindingEcho)
+		f := newFakeRelay(t, servers[1], "127.0.0.1:0")
+		f.set(func(f *fakeRelay) { f.openRelay = true })
+		opts := multiOpts(port, addrs("127.0.0.1", "127.0.0.2"))
+		opts.Username, opts.Credential = testUser, testPassword
+		res := Check(context.Background(), opts)
+		if n := len(servers[1].requests(stunMsgRefreshRequest)); n != 1 {
+			t.Errorf("Refresh requests = %d, want 1", n)
+		}
+		if res.RelayIP == "" || !hasStep(res.Steps, stepRelease, probe.StatusHealthy, "released") {
+			t.Errorf("relay IP %q, steps %+v", res.RelayIP, res.Steps)
+		}
+		if !hasStep(res.Steps, stepAllocate, probe.StatusWarn, "open relay") {
+			t.Errorf("open-relay reason lost: %+v", res.Steps)
+		}
+	})
+}
+
+func TestFailingSummaryKeepsPrimaryNote(t *testing.T) {
+	// Primary is an open relay (warn) and another address is dead: the
+	// summary names the dead address and still says why the primary warns.
+	servers, port := fakeServersOnPort(t, "127.0.0.1")
+	servers[0].handle(stunMsgBindingRequest, bindingEcho)
+	servers[0].handle(stunMsgAllocateRequest, allocSuccessFor)
+	servers[0].handle(stunMsgRefreshRequest, refreshOK)
+	res := Check(context.Background(), multiOpts(port, addrs("127.0.0.1", "127.0.0.3")))
+	if res.Status != probe.StatusWarn || !strings.Contains(res.Summary, "1 of 2 addresses failing: 127.0.0.3") {
+		t.Fatalf("got %s (%s)", res.Status, res.Summary)
+	}
+	if !strings.Contains(res.Summary, "open relay") {
+		t.Errorf("summary %q drops the primary's open-relay warning", res.Summary)
+	}
+
+	t.Run("redirect note", func(t *testing.T) {
+		alt := newFakeUDPServerAt(t, "127.0.0.1:0")
+		challengeOnly(alt)
+		altAP := netip.MustParseAddrPort(alt.addr())
+		servers, port := fakeServersOnPort(t, "127.0.0.1")
+		servers[0].handle(stunMsgBindingRequest, bindingEcho)
+		servers[0].handle(stunMsgAllocateRequest, func(r fakeRequest) []fakeReply {
+			return allocErrorFor(r, 300, "Try Alternate", alternateAttr(altAP))
+		})
+		res := Check(context.Background(), multiOpts(port, addrs("127.0.0.1", "127.0.0.3")))
+		if !strings.Contains(res.Summary, "1 of 2 addresses failing: 127.0.0.3") || !strings.Contains(res.Summary, "(redirected to "+altAP.String()+")") {
+			t.Errorf("summary %q", res.Summary)
+		}
+	})
+}
+
+func TestAuthenticatedAllocateRTTOwnStart(t *testing.T) {
+	s := newFakeUDPServer(t)
+	s.handle(stunMsgAllocateRequest, func(r fakeRequest) []fakeReply {
+		if !isAuthenticated(r) {
+			rep := challengeFor(r, "nonce-1")
+			rep[0].Delay = 300 * time.Millisecond
+			return rep
+		}
+		return allocSuccessFor(r)
+	})
+	_, step, _, _ := allocate(newTxn(t, s, 2*time.Second), 0x01, testCreds())
+	if step.Status != probe.StatusHealthy {
+		t.Fatalf("step %+v", step)
+	}
+	if step.RTTMs >= 200 {
+		t.Errorf("authenticated Allocate RTT = %d ms, includes the challenge round trip", step.RTTMs)
 	}
 }
 

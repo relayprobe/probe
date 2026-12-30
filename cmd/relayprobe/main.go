@@ -100,10 +100,19 @@ func printResult(res probe.CheckResult, jsonOut, credentialsGiven bool) error {
 	} else {
 		renderHuman(os.Stdout, res, credentialsGiven)
 	}
-	if res.Status == probe.StatusDown {
-		os.Exit(1)
+	if code := exitCode(res.Status); code != 0 {
+		os.Exit(code)
 	}
 	return nil
+}
+
+// exitCode is the process exit status for a verdict: non-zero only on down
+// (warn and unknown are not failures).
+func exitCode(s probe.Status) int {
+	if s == probe.StatusDown {
+		return 1
+	}
+	return 0
 }
 
 // renderHuman prints res for a terminal. credentialsGiven is whether the user
@@ -127,7 +136,7 @@ func renderHuman(w io.Writer, res probe.CheckResult, credentialsGiven bool) {
 		_, _ = fmt.Fprintln(w, "coverage:", line)
 		return
 	case probe.CoverageReachability:
-		if res.Kind == "turn" && res.Status != probe.StatusDown && !credentialsGiven {
+		if res.Kind == "turn" && (res.Status == probe.StatusHealthy || res.Status == probe.StatusWarn) && !credentialsGiven {
 			_, _ = fmt.Fprintln(w, "coverage: reachability only — add --username/--credential to test the relay")
 			return
 		}

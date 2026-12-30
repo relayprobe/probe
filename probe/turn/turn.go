@@ -105,14 +105,18 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		skipNote = "IPv6 not tested: no IPv6 route from this probe (" + joinAddrs(skipped) + ")"
 		dnsStep.Message += "; " + skipNote
 	}
+	var skippedResults []probe.AddressResult
+	for _, a := range skipped {
+		skippedResults = append(skippedResults, probe.AddressResult{IP: a.String(), Status: probe.StatusUnknown, Message: skippedIPv6Message})
+	}
 	if len(probed) == 0 {
 		// AAAA-only target seen from an IPv4-only probe: nothing was tested,
 		// which is neither the server's failure (down) nor a pass (healthy).
-		dnsStep.Status = probe.StatusWarn
 		res.ResolvedIP = resolved[0].String()
-		res.Status = probe.StatusWarn
+		res.Status = probe.StatusUnknown
 		res.Summary = fmt.Sprintf("%s: %s", res.Target, skipNote)
 		res.Steps = []probe.StepResult{dnsStep}
+		res.Addresses = skippedResults
 		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
@@ -165,7 +169,14 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 			if res.Status == probe.StatusDown {
 				res.Summary += "; " + fail
 			} else {
+				// Keep why the primary itself warns and where it redirected.
 				res.Summary = fmt.Sprintf("%s: %s", res.Target, fail)
+				if why := tp.warnReason(); why != "" {
+					res.Summary += "; " + why
+				}
+				if tp.out.note != "" {
+					res.Summary += " (" + tp.out.note + ")"
+				}
 			}
 		case others != probe.StatusHealthy && res.Status == probe.StatusHealthy:
 			res.Summary = fmt.Sprintf("%s reachable with warnings on other addresses — review addresses below", res.Target)
@@ -175,6 +186,11 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		}
 	}
 	if skipNote != "" {
+		if len(probes) == 1 {
+			res.Addresses = []probe.AddressResult{{IP: tp.addr.String(), Status: res.Status, Message: tp.addrMessage(primary == 0)}}
+		}
+		// Listed, but unknown entries never change a tested verdict.
+		res.Addresses = append(res.Addresses, skippedResults...)
 		res.Summary += " (" + skipNote + ")"
 	}
 	res.DurationMs = time.Since(start).Milliseconds()

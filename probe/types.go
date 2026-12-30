@@ -9,18 +9,30 @@ const (
 	StatusHealthy Status = "healthy"
 	StatusWarn    Status = "warn"
 	StatusDown    Status = "down"
+	// StatusUnknown: nothing could be tested from this probe (e.g. every
+	// address of the target was unroutable from here). Not a failure.
+	StatusUnknown Status = "unknown"
 )
 
 // WorstStatus returns the most severe status (down > warn > healthy).
+// Unknown entries (nothing tested) are ignored, so they never mask a tested
+// result; the result is unknown only when every status given is unknown.
 func WorstStatus(statuses ...Status) Status {
 	worst := StatusHealthy
+	tested := len(statuses) == 0
 	for _, s := range statuses {
 		switch s {
+		case StatusUnknown:
+			continue
 		case StatusDown:
 			return StatusDown
 		case StatusWarn:
 			worst = StatusWarn
 		}
+		tested = true
+	}
+	if !tested {
+		return StatusUnknown
 	}
 	return worst
 }

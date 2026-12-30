@@ -68,6 +68,12 @@ func TestWorstStatus(t *testing.T) {
 		{[]Status{StatusHealthy, StatusWarn}, StatusWarn},
 		{[]Status{StatusWarn, StatusDown, StatusHealthy}, StatusDown},
 		{[]Status{StatusDown, StatusWarn}, StatusDown},
+		{[]Status{StatusUnknown}, StatusUnknown},
+		{[]Status{StatusUnknown, StatusUnknown}, StatusUnknown},
+		{[]Status{StatusUnknown, StatusHealthy}, StatusHealthy}, // unknown never masks a tested result
+		{[]Status{StatusHealthy, StatusUnknown}, StatusHealthy},
+		{[]Status{StatusUnknown, StatusWarn}, StatusWarn},
+		{[]Status{StatusUnknown, StatusDown}, StatusDown},
 	}
 	for _, tc := range tests {
 		if got := WorstStatus(tc.in...); got != tc.want {

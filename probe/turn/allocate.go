@@ -122,19 +122,23 @@ func allocateAuth(t *txn, o openAllocation, c *creds) (alloc *allocation, step p
 		return nil, o.mk(probe.StatusDown, "401", "malformed 401 challenge (missing REALM/NONCE)"), reach, nil
 	}
 	attrs := o.attrs
+	authStart := time.Now() // the step's RTT is this request's, not the challenge's
+	mk := func(status probe.Status, code, msg string) probe.StepResult {
+		return probe.StepResult{Name: stepAllocate, Status: status, Code: code, Message: msg, RTTMs: time.Since(authStart).Milliseconds()}
+	}
 	ac := &creds{username: c.username, password: c.password, realm: o.realm, nonce: o.nonce}
 	staleRetried, familyRetried := false, false
 	for {
 		msgType, resp, txID, err := doAllocate(t, attrs, ac)
 		if err != nil {
-			return nil, o.mk(notAnswering(err, c.password)), reach, nil
+			return nil, mk(notAnswering(err, c.password)), reach, nil
 		}
 		if msgType == stunMsgAllocateSuccess {
 			a, ok := newAllocation(resp, txID, ac)
 			if !ok {
-				return a, o.mk(probe.StatusDown, "MALFORMED", "malformed Allocate success (no XOR-RELAYED-ADDRESS)"), reach, nil
+				return a, mk(probe.StatusDown, "MALFORMED", "malformed Allocate success (no XOR-RELAYED-ADDRESS)"), reach, nil
 			}
-			return a, o.mk(probe.StatusHealthy, "OK", fmt.Sprintf("Authenticated relay allocated (%s)", a.relayed)), probe.CoverageAllocation, nil
+			return a, mk(probe.StatusHealthy, "OK", fmt.Sprintf("Authenticated relay allocated (%s)", a.relayed)), probe.CoverageAllocation, nil
 		}
 		code, reason := parseErrorCode(resp[attrErrorCode])
 		reason = serverText(reason, c.password)
@@ -148,10 +152,10 @@ func allocateAuth(t *txn, o openAllocation, c *creds) (alloc *allocation, step p
 			continue
 		}
 		if code == 401 || code == 441 {
-			return nil, o.mk(probe.StatusDown, strconv.Itoa(code), fmt.Sprintf("credentials rejected (%d %s)", code, reason)), reach, nil
+			return nil, mk(probe.StatusDown, strconv.Itoa(code), fmt.Sprintf("credentials rejected (%d %s)", code, reason)), reach, nil
 		}
 		st, errCode, msg, alt := gradeAllocateError(code, reason, resp)
-		return nil, o.mk(st, errCode, msg), reach, alt
+		return nil, mk(st, errCode, msg), reach, alt
 	}
 }
 

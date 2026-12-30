@@ -2,14 +2,12 @@ package turn
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/relayprobe/probe/probe"
@@ -23,28 +21,28 @@ const (
 	phase2MinBudget = relayReleaseReserve + stunInitialRTO
 )
 
+const (
+	skippedIPv6Message = "IPv6 not tested (no IPv6 route from this probe)"
+	skippedNoTime      = "relay test skipped: no time left after waiting on other addresses"
+)
+
 // routeAvailable reports whether this host can send to an IPv6 address.
 // Tests stub it.
 var routeAvailable = hasRoute
 
 // hasRoute connects a UDP socket to a (nothing is sent): false when the
-// kernel has no route to it (network unreachable, no IPv6 stack or address).
+// connect fails for any reason (no route, no IPv6 stack or address).
 func hasRoute(a netip.Addr) bool {
 	network := "udp4"
 	if a.Is6() {
 		network = "udp6"
 	}
 	c, err := net.DialUDP(network, nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(a, 9)))
-	if err == nil {
-		_ = c.Close()
-		return true
+	if err != nil {
+		return false // any error (errno values differ per OS): treat as no route
 	}
-	for _, noRoute := range []error{syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.EADDRNOTAVAIL, syscall.EAFNOSUPPORT} {
-		if errors.Is(err, noRoute) {
-			return false
-		}
-	}
-	return true // another error: probe anyway and report it
+	_ = c.Close()
+	return true
 }
 
 func joinAddrs(as []netip.Addr) string {
@@ -208,14 +206,16 @@ func probePhase2(ctx context.Context, p *addrProbe, parsed ParsedURL, opts Optio
 	hasCreds := opts.Username != "" || opts.Credential != ""
 	followUp := p.open.alt != nil || (hasCreds && (p.open.challenged || p.open.alloc != nil))
 	if waited && followUp && time.Until(p.tx.deadline) < phase2MinBudget {
-		out := allocationOutcome{cov: p.open.cov}
-		step := p.open.step
-		step.Message += " — relay test skipped: no time left after waiting on other addresses"
-		out.steps = append(out.steps, step)
-		if p.open.alloc != nil {
-			out.steps = append(out.steps, release(p.tx, p.open.alloc))
+		step := &p.out.steps[0] // the open Allocate step
+		if p.open.challenged && hasCreds {
+			step.Message = "401 challenge received — auth active; " + skippedNoTime
+		} else {
+			step.Message += " — " + skippedNoTime
 		}
-		return out
+		if p.open.alloc != nil {
+			p.releaseOpen()
+		}
+		return p.out
 	}
 	var mapped netip.Addr
 	if ap, err := netip.ParseAddrPort(p.mapped); err == nil {
@@ -265,6 +265,17 @@ func (p *addrProbe) addrMessage(primary bool) string {
 		msg += fmt.Sprintf("; primary address, coverage %s", p.out.cov)
 	}
 	return msg
+}
+
+// warnReason is the message of the first warn step that counts toward the
+// verdict, or "".
+func (p *addrProbe) warnReason() string {
+	for _, s := range p.allSteps() {
+		if s.Status == probe.StatusWarn && s.Name != stepRelease {
+			return s.Message
+		}
+	}
+	return ""
 }
 
 // firstDown is the first down step that counts toward the verdict.
