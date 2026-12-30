@@ -117,6 +117,15 @@ func AllowServerSupplied(addr, original netip.Addr, allowPrivate bool) error {
 	return fmt.Errorf("%w: %s (server-supplied, target %s)", ErrBlockedIP, addr, original)
 }
 
+// IsAlwaysRefused reports whether a is never acceptable as a server-supplied
+// address, even with allowPrivate: invalid, link-local (incl. cloud
+// metadata), multicast, unspecified, broadcast, local-use NAT64 and Teredo,
+// checked raw and with any embedded IPv4 decoded (as AllowServerSupplied).
+func IsAlwaysRefused(a netip.Addr) bool {
+	a = a.WithZone("").Unmap()
+	return !a.IsValid() || alwaysRefused(a) || alwaysRefused(embeddedIPv4(a))
+}
+
 // alwaysRefused reports addresses never acceptable as a server-supplied peer.
 func alwaysRefused(a netip.Addr) bool {
 	if a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsMulticast() ||

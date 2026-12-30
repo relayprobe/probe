@@ -275,3 +275,26 @@ func TestResolvePublicIPs(t *testing.T) {
 		t.Fatalf("empty host: err=%v", err)
 	}
 }
+
+func TestIsAlwaysRefused(t *testing.T) {
+	for s, want := range map[string]bool{
+		"169.254.169.254":        true,
+		"::ffff:169.254.169.254": true,
+		"64:ff9b::a9fe:a9fe":     true, // NAT64-embedded metadata
+		"fe80::1":                true,
+		"fd00:ec2::254":          true,
+		"224.0.0.1":              true,
+		"0.0.0.0":                true,
+		"255.255.255.255":        true,
+		"10.0.0.5":               false,
+		"127.0.0.1":              false,
+		"8.8.8.8":                false,
+	} {
+		if got := IsAlwaysRefused(netip.MustParseAddr(s)); got != want {
+			t.Errorf("IsAlwaysRefused(%s) = %v, want %v", s, got, want)
+		}
+	}
+	if !IsAlwaysRefused(netip.Addr{}) {
+		t.Error("invalid address must be refused")
+	}
+}

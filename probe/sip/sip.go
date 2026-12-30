@@ -1,15 +1,15 @@
 package sip
 
 import (
-	"bufio"
 	"context"
-	"crypto/rand"
 	"crypto/x509"
-	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/relayprobe/probe/probe"
@@ -24,18 +24,57 @@ var tlsRootCAs *x509.CertPool
 // maxTLSTextRunes caps TLS messages that quote server-supplied text.
 const maxTLSTextRunes = 256
 
+// maxProbedAddrs caps how many resolved addresses one check probes.
+const maxProbedAddrs = 4
+
+const skippedIPv6Message = "IPv6 not tested (no IPv6 route from this probe)"
+
 // Options configures a lightweight RFC 3261 SIP OPTIONS probe.
 type Options struct {
-	Host         string
-	Port         int
+	Host         string // host or host:port; a port here wins over Port
+	Port         int    // 0: SRV for hostnames, else the transport's default port
 	Transport    string // udp | tcp | tls
 	Timeout      time.Duration
 	AllowPrivate bool
 	Region       string
 	ProbeIP      string
+	// Resolver resolves hosts (and SRV, if it implements SRVResolver); nil
+	// uses net.DefaultResolver.
+	Resolver netguard.Resolver
 }
 
-// Check executes a single SIP OPTIONS ping (secondary tab / v0.2 preview).
+// routeAvailable reports whether this host can send to an address. Tests
+// stub it. (Same check as the turn package's.)
+var routeAvailable = hasRoute
+
+// hasRoute connects a UDP socket to a (nothing is sent): false when the
+// connect fails for any reason (no route, no IPv6 stack or address).
+func hasRoute(a netip.Addr) bool {
+	network := "udp4"
+	if a.Is6() {
+		network = "udp6"
+	}
+	c, err := net.DialUDP(network, nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(a, 9)))
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
+}
+
+// plan is what every probed address shares.
+type plan struct {
+	transport string
+	port      int
+	uri       string   // Request-URI
+	toHost    string   // To header host
+	tlsNames  []string // original domain, then SRV target
+	display   string   // target as shown in summaries
+}
+
+// Check sends one SIP OPTIONS (spec "SIP behaviour") to every resolved
+// address (IPv4 first, at most maxProbedAddrs; IPv6 skipped without a
+// route), concurrently, and grades the matching final response.
 func Check(ctx context.Context, opts Options) probe.CheckResult {
 	start := time.Now()
 	if opts.Timeout <= 0 {
@@ -48,258 +87,325 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 	if transport == "" {
 		transport = "tls"
 	}
+	res := probe.CheckResult{
+		Kind:      "sip",
+		Target:    opts.Host,
+		Transport: strings.ToUpper(transport),
+		Coverage:  probe.CoverageReachability,
+		Region:    opts.Region,
+		ProbeIP:   opts.ProbeIP,
+		CheckedAt: start.UTC(),
+	}
+	fail := func(summary string, steps ...probe.StepResult) probe.CheckResult {
+		res.Status = probe.StatusDown
+		res.Summary = summary
+		res.Steps = append(res.Steps, steps...)
+		res.DurationMs = time.Since(start).Milliseconds()
+		return res
+	}
 	if transport != "udp" && transport != "tcp" && transport != "tls" {
-		return probe.CheckResult{
-			Kind:       "sip",
-			Target:     opts.Host,
-			Transport:  strings.ToUpper(transport),
-			Status:     probe.StatusDown,
-			Summary:    "Unsupported SIP transport (use udp, tcp, or tls)",
-			CheckedAt:  start.UTC(),
-			DurationMs: time.Since(start).Milliseconds(),
-		}
+		return fail("Unsupported SIP transport (use udp, tcp, or tls)")
 	}
 
-	host := strings.TrimSpace(strings.Trim(opts.Host, "[]"))
+	host := strings.TrimSpace(opts.Host)
 	port := opts.Port
 	if h, p, err := net.SplitHostPort(host); err == nil {
 		host = h
 		pn, err := strconv.Atoi(p)
 		if err != nil || pn < 1 || pn > 65535 {
-			return probe.CheckResult{
-				Kind:       "sip",
-				Target:     opts.Host,
-				Transport:  strings.ToUpper(transport),
-				Status:     probe.StatusDown,
-				Summary:    fmt.Sprintf("Invalid SIP port %q", p),
-				CheckedAt:  start.UTC(),
-				DurationMs: time.Since(start).Milliseconds(),
-			}
+			return fail(fmt.Sprintf("Invalid SIP port %q", p))
 		}
 		port = pn
 	}
-	if host == "" || strings.ContainsAny(host, "\r\n \t@<>") {
-		return probe.CheckResult{
-			Kind:       "sip",
-			Target:     opts.Host,
-			Transport:  strings.ToUpper(transport),
-			Status:     probe.StatusDown,
-			Summary:    "Invalid SIP hostname",
-			CheckedAt:  start.UTC(),
-			DurationMs: time.Since(start).Milliseconds(),
-		}
+	host = strings.Trim(host, "[]")
+	if port < 0 || port > 65535 {
+		return fail(fmt.Sprintf("Invalid SIP port %d", port))
 	}
-	if port <= 0 {
-		if transport == "tls" {
-			port = 5061
-		} else {
-			port = 5060
-		}
+	if host == "" || strings.ContainsAny(host, "\r\n \t@<>;?") {
+		return fail("Invalid SIP hostname")
+	}
+	explicitPort := port > 0
+	if !explicitPort {
+		port = defaultPort(transport)
+	}
+	_, ipErr := netip.ParseAddr(host)
+	isIP := ipErr == nil
+
+	res.Target = net.JoinHostPort(host, strconv.Itoa(port))
+	res.CLICommand = fmt.Sprintf("relayprobe sip %s --transport %s", res.Target, transport)
+	p := plan{transport: transport, port: port, toHost: uriHost(host), tlsNames: []string{host}, display: res.Target}
+	p.uri = "sip:" + uriHost(host)
+	if explicitPort {
+		p.uri = "sip:" + res.Target
 	}
 
-	target := net.JoinHostPort(host, strconv.Itoa(port))
-	res := probe.CheckResult{
-		Kind:       "sip",
-		Target:     target,
-		Transport:  strings.ToUpper(transport),
-		Coverage:   probe.CoverageReachability,
-		Region:     opts.Region,
-		ProbeIP:    opts.ProbeIP,
-		CheckedAt:  start.UTC(),
-		CLICommand: fmt.Sprintf("relayprobe sip %s --transport %s", target, transport),
+	// SRV (RFC 3263) only for a hostname without an explicit port.
+	var srv *srvTarget
+	if !explicitPort && !isIP {
+		t, found, step, err := lookupSRV(ctx, opts.Resolver, host, transport)
+		if step.Name != "" {
+			res.Steps = append(res.Steps, step)
+		}
+		if err != nil {
+			return fail(fmt.Sprintf("%s: %s", host, step.Message))
+		}
+		if found {
+			srv = &t
+			p.port = t.port
+			p.display = fmt.Sprintf("%s (SRV %s)", host, net.JoinHostPort(probe.CleanText(t.host, maxNameRunes), strconv.Itoa(t.port)))
+			if !strings.EqualFold(t.host, host) {
+				p.tlsNames = append(p.tlsNames, t.host)
+			}
+			res.Target = host
+			res.CLICommand = fmt.Sprintf("relayprobe sip %s --transport %s", host, transport)
+		}
 	}
 
 	dnsStart := time.Now()
-	addr, err := netguard.ResolvePublicIP(ctx, host, nil, opts.AllowPrivate)
+	var resolved []netip.Addr
+	var err error
+	if srv != nil {
+		resolved, err = resolveSRVTarget(ctx, srv.host, opts.Resolver, opts.AllowPrivate)
+	} else {
+		resolved, err = netguard.ResolvePublicIPs(ctx, host, opts.Resolver, opts.AllowPrivate)
+	}
 	dnsRTT := time.Since(dnsStart).Milliseconds()
 	if err != nil {
-		res.Status = probe.StatusDown
-		res.Summary = err.Error()
-		res.Steps = []probe.StepResult{{Name: "DNS & Safety", Status: probe.StatusDown, Message: err.Error(), RTTMs: dnsRTT}}
+		return fail(err.Error(), probe.StepResult{Name: "DNS & Safety", Status: probe.StatusDown, Message: err.Error(), RTTMs: dnsRTT})
+	}
+	if len(resolved) > maxProbedAddrs {
+		resolved = resolved[:maxProbedAddrs]
+	}
+	var probed, skipped []netip.Addr
+	for _, a := range resolved {
+		if a.Is6() && !routeAvailable(a) {
+			skipped = append(skipped, a)
+			continue
+		}
+		probed = append(probed, a)
+	}
+	dnsStep := probe.StepResult{Name: "DNS Resolution", Status: probe.StatusHealthy, Code: "OK", Message: "Resolved to " + joinAddrs(resolved), RTTMs: dnsRTT}
+	if srv != nil {
+		dnsStep.Message = fmt.Sprintf("Resolved %s to %s", probe.CleanText(srv.host, maxNameRunes), joinAddrs(resolved))
+	}
+	var skipNote string
+	var skippedResults []probe.AddressResult
+	if len(skipped) > 0 {
+		skipNote = "IPv6 not tested: no IPv6 route from this probe (" + joinAddrs(skipped) + ")"
+		dnsStep.Message += "; " + skipNote
+		for _, a := range skipped {
+			skippedResults = append(skippedResults, probe.AddressResult{IP: a.String(), Status: probe.StatusUnknown, Message: skippedIPv6Message})
+		}
+	}
+	res.Steps = append(res.Steps, dnsStep)
+	if len(probed) == 0 {
+		res.ResolvedIP = resolved[0].String()
+		res.Status = probe.StatusUnknown
+		res.Coverage = "" // nothing was tested: claim no coverage
+		res.Summary = fmt.Sprintf("%s: %s", res.Target, skipNote)
+		res.Addresses = skippedResults
 		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
-	res.ResolvedIP = addr.String()
-	res.Steps = append(res.Steps, probe.StepResult{
-		Name:    "DNS Resolution",
-		Status:  probe.StatusHealthy,
-		Code:    "OK",
-		Message: fmt.Sprintf("Resolved to %s", addr.String()),
-		RTTMs:   dnsRTT,
-	})
 
-	dialAddr := net.JoinHostPort(addr.String(), strconv.Itoa(port))
-	var conn net.Conn
-	if transport == "tls" {
-		tlsStart := time.Now()
-		d := &net.Dialer{Timeout: opts.Timeout}
-		tc, info, err := tlsinfo.Dial(ctx, d, dialAddr, []string{host}, tlsRootCAs)
-		tlsRTT := time.Since(tlsStart).Milliseconds()
-		if err != nil {
-			res.Status = probe.StatusDown
-			res.Summary = "SIP TLS handshake failed — check certificate and port 5061"
-			if info.VerifyErr != nil {
-				res.TLSDays = info.Days
-				res.Steps = append(res.Steps, tlsinfo.Step(info, tlsRTT))
-			} else {
-				res.Steps = append(res.Steps, probe.StepResult{Name: "TLS Handshake", Status: probe.StatusDown, Message: probe.CleanText(err.Error(), maxTLSTextRunes), RTTMs: tlsRTT})
+	probes := make([]*addrProbe, len(probed))
+	var wg sync.WaitGroup
+	for i, a := range probed {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			probes[i] = probeAddr(ctx, a, p, opts.Timeout)
+		}()
+	}
+	wg.Wait()
+
+	primary := -1
+	for i, pr := range probes {
+		if pr.status != probe.StatusDown {
+			primary = i
+			break
+		}
+	}
+	top := max(primary, 0)
+	tp := probes[top]
+	res.ResolvedIP = tp.addr.String()
+	res.Steps = append(res.Steps, tp.steps...)
+	res.TLSDays = tp.tlsDays
+	res.TotalRTTMs = tp.rtt
+	res.Coverage = tp.cov
+	res.Status = tp.status
+	res.Summary = tp.summary
+
+	if len(probes) > 1 {
+		var failing []string
+		others := probe.StatusHealthy
+		for i, pr := range probes {
+			res.Addresses = append(res.Addresses, probe.AddressResult{IP: pr.addr.String(), Status: pr.status, Message: pr.message()})
+			if pr.status == probe.StatusDown {
+				failing = append(failing, pr.addr.String())
 			}
-			res.DurationMs = time.Since(start).Milliseconds()
-			return res
+			if i != primary && pr.status != probe.StatusHealthy {
+				others = probe.StatusWarn
+			}
 		}
-		conn = tc
-		res.TLSDays = info.Days
-		res.Steps = append(res.Steps, tlsinfo.Step(info, tlsRTT))
-	} else {
-		d := &net.Dialer{Timeout: opts.Timeout}
-		c, err := d.DialContext(ctx, transport, dialAddr)
-		if err != nil {
-			res.Status = probe.StatusDown
-			res.Summary = fmt.Sprintf("SIP %s unreachable — check firewall / allowlist", strings.ToUpper(transport))
-			res.Steps = append(res.Steps, probe.StepResult{Name: "Connect", Status: probe.StatusDown, Message: err.Error()})
-			res.DurationMs = time.Since(start).Milliseconds()
-			return res
+		switch {
+		case primary < 0:
+			res.Summary = fmt.Sprintf("all %d addresses failing — %s", len(probes), res.Summary)
+		case len(failing) > 0:
+			res.Summary = fmt.Sprintf("%s: %d of %d addresses failing: %s", res.Target, len(failing), len(probes), strings.Join(failing, ", "))
+		case others != probe.StatusHealthy && res.Status == probe.StatusHealthy:
+			res.Summary = fmt.Sprintf("%s reachable with warnings on other addresses — review addresses below", res.Target)
 		}
-		conn = c
-	}
-	defer conn.Close()
-	if dl, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(dl)
-	}
-
-	req := buildOptionsRequest(host, port, transport)
-	optStart := time.Now()
-	if _, err := conn.Write([]byte(req)); err != nil {
-		res.Status = probe.StatusDown
-		res.Summary = "Failed to send SIP OPTIONS"
-		res.Steps = append(res.Steps, probe.StepResult{Name: "SIP OPTIONS", Status: probe.StatusDown, Message: err.Error()})
-		res.DurationMs = time.Since(start).Milliseconds()
-		return res
-	}
-
-	statusLine, serverHeader, err := readSIPResponse(conn, transport == "udp")
-	optRTT := time.Since(optStart).Milliseconds()
-	if err != nil {
-		res.Status = probe.StatusDown
-		res.Summary = fmt.Sprintf("No SIP response on %s/%d (firewall may drop unknown IPs)", strings.ToUpper(transport), port)
-		res.Steps = append(res.Steps, probe.StepResult{Name: "SIP OPTIONS", Status: probe.StatusDown, Message: err.Error(), RTTMs: optRTT})
-		res.DurationMs = time.Since(start).Milliseconds()
-		return res
-	}
-
-	res.TotalRTTMs = optRTT
-	code := parseStatusCode(statusLine)
-	st := probe.StatusHealthy
-	msg := statusLine
-	if serverHeader != "" {
-		msg = fmt.Sprintf("%s · %s", statusLine, serverHeader)
-	}
-	if code == 401 || code == 403 || code == 404 || code == 405 {
-		st = probe.StatusWarn
-		msg += " (host alive — auth/ACL active)"
-	} else if code >= 500 || code == 0 {
-		st = probe.StatusDown
-	}
-	res.Steps = append(res.Steps, probe.StepResult{
-		Name:    "SIP OPTIONS",
-		Status:  st,
-		Code:    strconv.Itoa(code),
-		Message: msg,
-		RTTMs:   optRTT,
-	})
-
-	if code >= 200 && code < 300 {
-		res.Coverage = probe.CoverageFull
-	}
-	res.Status = st
-	for _, s := range res.Steps {
-		if s.Status == probe.StatusWarn && res.Status == probe.StatusHealthy {
-			res.Status = probe.StatusWarn
+		if primary >= 0 {
+			res.Status = probe.WorstStatus(res.Status, others)
 		}
 	}
-	res.Summary = fmt.Sprintf("%s responded %s (%d ms)", target, statusLine, optRTT)
+	if skipNote != "" {
+		if len(probes) == 1 {
+			res.Addresses = []probe.AddressResult{{IP: tp.addr.String(), Status: res.Status, Message: tp.message()}}
+		}
+		res.Addresses = append(res.Addresses, skippedResults...) // listed; never change a tested verdict
+		res.Summary += " (" + skipNote + ")"
+	}
 	res.DurationMs = time.Since(start).Milliseconds()
 	return res
 }
 
-func randomHex(n int) string {
-	b := make([]byte, n)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+func defaultPort(transport string) int {
+	if transport == "tls" {
+		return 5061
+	}
+	return 5060
 }
 
-func buildOptionsRequest(host string, port int, transport string) string {
-	branch := "z9hG4bK-" + randomHex(8)
-	callID := randomHex(12) + "@probe.relayprobe.net"
-	tag := randomHex(6)
-	tr := strings.ToUpper(transport)
-	return fmt.Sprintf(
-		"OPTIONS sip:%s:%d SIP/2.0\r\n"+
-			"Via: SIP/2.0/%s probe.relayprobe.net:5060;branch=%s;rport\r\n"+
-			"Max-Forwards: 70\r\n"+
-			"To: <sip:%s>\r\n"+
-			"From: <sip:probe@probe.relayprobe.net>;tag=%s\r\n"+
-			"Call-ID: %s\r\n"+
-			"CSeq: 1 OPTIONS\r\n"+
-			"User-Agent: RelayProbe/0.3 (+https://relayprobe.com/probes)\r\n"+
-			"Accept: application/sdp\r\n"+
-			"Content-Length: 0\r\n\r\n",
-		host, port, tr, branch, host, tag, callID,
-	)
+// uriHost brackets IPv6 literals for SIP URIs.
+func uriHost(h string) string {
+	if strings.Contains(h, ":") {
+		return "[" + h + "]"
+	}
+	return h
 }
 
-func readSIPResponse(conn net.Conn, isUDP bool) (statusLine, server string, err error) {
-	if isUDP {
-		buf := make([]byte, 4096)
-		n, err := conn.Read(buf)
-		if err != nil {
-			return "", "", err
-		}
-		lines := strings.Split(string(buf[:n]), "\r\n")
-		if len(lines) == 0 {
-			return "", "", fmt.Errorf("empty SIP response")
-		}
-		statusLine = strings.TrimSpace(lines[0])
-		for _, l := range lines[1:] {
-			lower := strings.ToLower(l)
-			if strings.HasPrefix(lower, "server:") || strings.HasPrefix(lower, "user-agent:") {
-				server = strings.TrimSpace(l[strings.Index(l, ":")+1:])
-				break
+func joinAddrs(as []netip.Addr) string {
+	s := make([]string, len(as))
+	for i, a := range as {
+		s[i] = a.String()
+	}
+	return strings.Join(s, ", ")
+}
+
+// addrProbe is the outcome for one resolved address.
+type addrProbe struct {
+	addr    netip.Addr
+	steps   []probe.StepResult
+	status  probe.Status
+	cov     probe.Coverage
+	rtt     int64
+	tlsDays *int
+	summary string
+}
+
+// message is the one-line outcome for CheckResult.Addresses.
+func (a *addrProbe) message() string {
+	for _, want := range []probe.Status{probe.StatusDown, probe.StatusWarn} {
+		for _, s := range a.steps {
+			if s.Status == want {
+				return s.Name + ": " + s.Message
 			}
 		}
-		return statusLine, server, nil
 	}
-
-	br := bufio.NewReaderSize(conn, 16*1024)
-	first, err := br.ReadString('\n')
-	if err != nil {
-		return "", "", err
-	}
-	statusLine = strings.TrimSpace(first)
-	totalBytes := len(first)
-	for totalBytes < 16*1024 {
-		line, err := br.ReadString('\n')
-		if err != nil {
-			break
-		}
-		totalBytes += len(line)
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			break
-		}
-		lower := strings.ToLower(trimmed)
-		if strings.HasPrefix(lower, "server:") || strings.HasPrefix(lower, "user-agent:") {
-			server = strings.TrimSpace(trimmed[strings.Index(trimmed, ":")+1:])
-		}
-	}
-	return statusLine, server, nil
+	return fmt.Sprintf("responded (OPTIONS %d ms)", a.rtt)
 }
 
-func parseStatusCode(statusLine string) int {
-	parts := strings.Fields(statusLine)
-	if len(parts) < 2 {
-		return 0
+// probeAddr connects to addr, sends OPTIONS and grades the final response.
+func probeAddr(ctx context.Context, addr netip.Addr, p plan, timeout time.Duration) *addrProbe {
+	out := &addrProbe{addr: addr, status: probe.StatusDown, cov: probe.CoverageReachability}
+	down := func(summary string, step probe.StepResult) *addrProbe {
+		out.steps = append(out.steps, step)
+		out.summary = summary
+		return out
 	}
-	c, _ := strconv.Atoi(parts[1])
-	return c
+	dialAddr := net.JoinHostPort(addr.String(), strconv.Itoa(p.port))
+	tr := strings.ToUpper(p.transport)
+	d := &net.Dialer{Timeout: timeout}
+	var conn net.Conn
+	if p.transport == "tls" {
+		tlsStart := time.Now()
+		tc, info, err := tlsinfo.Dial(ctx, d, dialAddr, p.tlsNames, tlsRootCAs)
+		tlsRTT := time.Since(tlsStart).Milliseconds()
+		if err != nil {
+			summary := fmt.Sprintf("SIP TLS handshake failed — check certificate and port %d", p.port)
+			if info.VerifyErr != nil {
+				out.tlsDays = info.Days
+				return down(summary, tlsinfo.Step(info, tlsRTT))
+			}
+			return down(summary, probe.StepResult{Name: "TLS Handshake", Status: probe.StatusDown, Message: probe.CleanText(err.Error(), maxTLSTextRunes), RTTMs: tlsRTT})
+		}
+		conn = tc
+		out.tlsDays = info.Days
+		out.steps = append(out.steps, tlsinfo.Step(info, tlsRTT))
+	} else {
+		c, err := d.DialContext(ctx, p.transport, dialAddr)
+		if err != nil {
+			return down(fmt.Sprintf("SIP %s unreachable — check firewall / allowlist", tr), probe.StepResult{Name: "Connect", Status: probe.StatusDown, Message: err.Error()})
+		}
+		conn = c
+	}
+	defer conn.Close()
+	deadline, _ := ctx.Deadline()
+
+	req := newRequest(p.uri, p.toHost, p.transport, conn.LocalAddr())
+	optStart := time.Now()
+	resp, err := transact(conn, p.transport == "udp", deadline, req)
+	out.rtt = time.Since(optStart).Milliseconds()
+	if err != nil {
+		step := probe.StepResult{Name: "SIP OPTIONS", Status: probe.StatusDown, Message: probe.CleanText(err.Error(), maxTLSTextRunes), RTTMs: out.rtt}
+		var nf *noFinalError
+		switch {
+		case errors.Is(err, errMalformed):
+			step.Code = "MALFORMED"
+			return down(fmt.Sprintf("%s sent a malformed SIP response", p.display), step)
+		case errors.As(err, &nf):
+			step.Code = "TIMEOUT"
+		}
+		return down(fmt.Sprintf("No SIP response on %s/%d (firewall may drop unknown IPs)", tr, p.port), step)
+	}
+
+	st, cov, note := grade(resp.code)
+	msg := "SIP/2.0 " + resp.statusText()
+	if resp.server != "" {
+		msg += " · " + resp.server
+	}
+	msg += note
+	out.steps = append(out.steps, probe.StepResult{Name: "SIP OPTIONS", Status: st, Code: strconv.Itoa(resp.code), Message: msg, RTTMs: out.rtt})
+	out.cov = cov
+	statuses := make([]probe.Status, len(out.steps))
+	for i, s := range out.steps {
+		statuses[i] = s.Status
+	}
+	out.status = probe.WorstStatus(statuses...)
+	switch out.status {
+	case probe.StatusDown:
+		out.summary = fmt.Sprintf("%s answered %s (server error)", p.display, resp.statusText())
+	case probe.StatusWarn:
+		out.summary = fmt.Sprintf("%s responded %s (%d ms) with warnings — review checks below", p.display, resp.statusText(), out.rtt)
+	default:
+		out.summary = fmt.Sprintf("%s responded %s (%d ms)", p.display, resp.statusText(), out.rtt)
+	}
+	return out
+}
+
+// grade maps a final response code to status, coverage and a message note
+// (spec "SIP behaviour" grading table).
+func grade(code int) (probe.Status, probe.Coverage, string) {
+	switch {
+	case code >= 200 && code < 300:
+		return probe.StatusHealthy, probe.CoverageFull, ""
+	case code == 401 || code == 403 || code == 407:
+		return probe.StatusHealthy, probe.CoverageReachability, " (host alive — auth/ACL active)"
+	case code == 501 || (code >= 300 && code < 500) || code >= 600:
+		return probe.StatusHealthy, probe.CoverageReachability, " (server alive and parsing SIP)"
+	default:
+		return probe.StatusDown, probe.CoverageReachability, " (server error)"
+	}
 }

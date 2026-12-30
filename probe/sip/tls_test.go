@@ -1,16 +1,9 @@
 package sip
 
 import (
-	"bufio"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"math/big"
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -18,81 +11,76 @@ import (
 	"github.com/relayprobe/probe/probe"
 )
 
-// tlsSIPServer serves a canned 200 OK over TLS with a self-signed certificate
-// for 127.0.0.1 expiring in notAfter, and trusts it via tlsRootCAs.
-func tlsSIPServer(t *testing.T, notAfter time.Duration) string {
+func tlsStep(t *testing.T, res probe.CheckResult) probe.StepResult {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "SIP Test CA"},
-		NotBefore: time.Now().Add(-240 * time.Hour), NotAfter: time.Now().Add(notAfter),
-		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, BasicConstraintsValid: true, IsCA: true,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	leaf, _ := x509.ParseCertificate(der)
-	pool := x509.NewCertPool()
-	pool.AddCert(leaf)
-	prev := tlsRootCAs
-	tlsRootCAs = pool
-	t.Cleanup(func() { tlsRootCAs = prev })
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}, MinVersion: tls.VersionTLS12})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer c.Close()
-				br := bufio.NewReader(c)
-				for {
-					line, err := br.ReadString('\n')
-					if err != nil || line == "\r\n" {
-						break
-					}
-				}
-				_, _ = c.Write([]byte("SIP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n"))
-			}()
+	for _, s := range res.Steps {
+		if s.Name == "TLS Certificate" {
+			return s
 		}
-	}()
-	return ln.Addr().String()
+	}
+	t.Fatalf("no TLS Certificate step: %+v", res.Steps)
+	return probe.StepResult{}
 }
 
 func TestCheckTLSExpiredCertReportsDaysAndReason(t *testing.T) {
-	addr := tlsSIPServer(t, -60*time.Hour)
-	res := Check(context.Background(), Options{Host: addr, Transport: "tls", Timeout: 2 * time.Second, AllowPrivate: true})
-	if res.Status != probe.StatusDown {
-		t.Fatalf("status %s: %+v", res.Status, res.Steps)
+	f := newTLSSIP(t, -60*time.Hour, replyWith(200, "OK"))
+	res := Check(context.Background(), optsFor(f, "tls"))
+	if res.Status != probe.StatusDown || res.Coverage != probe.CoverageReachability {
+		t.Fatalf("status %s coverage %q: %+v", res.Status, res.Coverage, res.Steps)
 	}
 	if res.TLSDays == nil || *res.TLSDays >= 0 {
 		t.Errorf("TLSDays %v, want negative", res.TLSDays)
 	}
-	found := false
-	for _, st := range res.Steps {
-		if st.Name == "TLS Certificate" && st.Status == probe.StatusDown && strings.Contains(st.Message, "expired") {
-			found = true
-		}
-	}
-	if !found {
-		t.Errorf("no expired TLS Certificate step: %+v", res.Steps)
+	if st := tlsStep(t, res); st.Status != probe.StatusDown || !strings.Contains(st.Message, "expired") {
+		t.Errorf("TLS step %+v", st)
 	}
 }
 
 func TestCheckTLSValidCert(t *testing.T) {
-	addr := tlsSIPServer(t, 90*24*time.Hour)
-	res := Check(context.Background(), Options{Host: addr, Transport: "tls", Timeout: 2 * time.Second, AllowPrivate: true})
+	f := newTLSSIP(t, 90*24*time.Hour, replyWith(200, "OK"))
+	res := Check(context.Background(), optsFor(f, "tls"))
 	if res.Status != probe.StatusHealthy || res.TLSDays == nil || *res.TLSDays < 89 {
 		t.Fatalf("status %s days %v: %+v", res.Status, res.TLSDays, res.Steps)
 	}
+	if v := f.requests()[0].headers["via"]; !strings.HasPrefix(v, "SIP/2.0/TLS ") {
+		t.Errorf("Via %q", v)
+	}
+}
+
+// sipsSRV points _sips._tcp.example.test at sip.provider.test on f.
+func sipsSRV(f *fakeSIP) *fakeDNS {
+	return &fakeDNS{
+		hosts: map[string][]netip.Addr{"sip.provider.test": ips("127.0.0.1")},
+		srv:   map[string][]*net.SRV{"_sips._tcp.example.test": {{Target: "sip.provider.test.", Port: uint16(f.port()), Priority: 1}}},
+	}
+}
+
+func TestSIPTLSNameEitherMatches(t *testing.T) {
+	t.Run("SRV target", func(t *testing.T) {
+		f := newTLSSIP(t, 90*24*time.Hour, replyWith(200, "OK"), "sip.provider.test")
+		res := Check(context.Background(), Options{Host: "example.test", Transport: "tls", Timeout: 2 * time.Second, AllowPrivate: true, Resolver: sipsSRV(f)})
+		if res.Status != probe.StatusHealthy {
+			t.Fatalf("status %s: %s %+v", res.Status, res.Summary, res.Steps)
+		}
+		if st := tlsStep(t, res); !strings.Contains(st.Message, "matched sip.provider.test") {
+			t.Errorf("TLS step should name the matched SRV target: %q", st.Message)
+		}
+	})
+	t.Run("original domain", func(t *testing.T) {
+		f := newTLSSIP(t, 90*24*time.Hour, replyWith(200, "OK"), "example.test")
+		res := Check(context.Background(), Options{Host: "example.test", Transport: "tls", Timeout: 2 * time.Second, AllowPrivate: true, Resolver: sipsSRV(f)})
+		if res.Status != probe.StatusHealthy {
+			t.Fatalf("status %s: %s %+v", res.Status, res.Summary, res.Steps)
+		}
+		if st := tlsStep(t, res); strings.Contains(st.Message, "matched") {
+			t.Errorf("domain match needs no note: %q", st.Message)
+		}
+	})
+	t.Run("neither", func(t *testing.T) {
+		f := newTLSSIP(t, 90*24*time.Hour, replyWith(200, "OK"), "other.test")
+		res := Check(context.Background(), Options{Host: "example.test", Transport: "tls", Timeout: 2 * time.Second, AllowPrivate: true, Resolver: sipsSRV(f)})
+		if res.Status != probe.StatusDown || !strings.Contains(tlsStep(t, res).Message, "hostname mismatch") {
+			t.Fatalf("status %s: %+v", res.Status, res.Steps)
+		}
+	})
 }
