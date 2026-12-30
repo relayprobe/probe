@@ -115,6 +115,13 @@ func relayRoundTrip(ctx context.Context, t *txn, a *allocation, original netip.A
 		password = a.creds.password
 	}
 	perm := createPermission(t, a, pub, password)
+	if perm.Status != probe.StatusHealthy && source == peerAddrRoute {
+		// The peer IP was a guess (e.g. a private route IP behind NAT): a
+		// refusal may be about our guess, not the server.
+		perm.Status = probe.StatusHealthy
+		steps = append(steps, perm)
+		return inconclusive("permission for a guessed peer address failed; this host's public " + network[3:] + " address is unknown")
+	}
 	steps = append(steps, perm)
 	if perm.Status != probe.StatusHealthy {
 		return steps, cov, nil, perm.Status

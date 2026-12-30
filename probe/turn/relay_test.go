@@ -365,7 +365,8 @@ func TestRelayPrivateAddressBlocked(t *testing.T) {
 	}
 }
 
-func TestRelayPermissionErrors(t *testing.T) {
+// TestRelayPermission403 covers 403 (warn) and the other permission errors (down).
+func TestRelayPermission403(t *testing.T) {
 	permErr := func(code int, reason string) fakeHandler {
 		return func(r fakeRequest) []fakeReply {
 			return []fakeReply{{Data: stunMsg(stunMsgCreatePermError, r.TxID, errorCodeAttr(code, reason))}}
@@ -467,9 +468,8 @@ func TestReleaseAfterRelayFailure(t *testing.T) {
 }
 
 func TestRelayReservesReleaseBudget(t *testing.T) {
-	// The server answers the release only if it arrives ≥ 400 ms before the
-	// check deadline would have passed without the reserve: the relay loop
-	// must stop at deadline − 500 ms.
+	// The relay loop stops at deadline − 500 ms, so the release goes out well
+	// before the deadline (≤ Timeout − 400 ms allows for scheduling slack).
 	s := newFakeUDPServer(t)
 	f := newFakeRelay(t, s, "127.0.0.1:0")
 	f.set(func(f *fakeRelay) { f.dropSend = true })
@@ -483,7 +483,9 @@ func TestRelayReservesReleaseBudget(t *testing.T) {
 	if at := refs[0].At.Sub(begin); at > opts.Timeout-400*time.Millisecond {
 		t.Errorf("release sent at %v, after deadline − 400 ms", at)
 	}
-	_ = res
+	if res.Status != probe.StatusDown {
+		t.Errorf("status = %s, want down (loopback heuristic)", res.Status)
+	}
 }
 
 func TestRelayOverTCP(t *testing.T) {
@@ -581,6 +583,24 @@ func TestRelayIPv6FallbackTo4(t *testing.T) {
 		}
 	})
 
+	for code, reason := range map[int]string{403: "Forbidden", 500: "Server Error"} {
+		t.Run("permission refused for guessed address "+reason, func(t *testing.T) {
+			s, _ := newServer(t)
+			s.handle(stunMsgCreatePermRequest, func(r fakeRequest) []fakeReply {
+				return []fakeReply{{Data: stunMsg(stunMsgCreatePermError, r.TxID, errorCodeAttr(code, reason))}}
+			})
+			opts := relayOpts(s)
+			opts.TrustPeerNetwork = true
+			res := Check(context.Background(), opts)
+			if res.Status != probe.StatusHealthy || res.Coverage != probe.CoverageAllocation {
+				t.Fatalf("got %s/%s: %+v", res.Status, res.Coverage, res.Steps)
+			}
+			if !hasStep(res.Steps, "Relay Round-trip", probe.StatusHealthy, "relay test inconclusive from this network") {
+				t.Errorf("steps %+v", res.Steps)
+			}
+		})
+	}
+
 	t.Run("never a false down", func(t *testing.T) {
 		// B's public IPv4 address is unknown (assumed from its route), so even
 		// a trusted network cannot make a lost token red.
@@ -676,5 +696,120 @@ func TestRelayIgnoresForeignDatagrams(t *testing.T) {
 				t.Errorf("B sent to %s", dst)
 			}
 		}
+	}
+}
+
+func TestRelayBehindNATInconclusive(t *testing.T) {
+	// B's Binding reports a different port than B's local one (NAT): with the
+	// flag off a lost token is inconclusive, not down.
+	s := newFakeUDPServer(t)
+	f := newFakeRelay(t, s, "127.0.0.1:0")
+	f.set(func(f *fakeRelay) { f.dropSend = true })
+	s.handle(stunMsgBindingRequest, func(r fakeRequest) []fakeReply {
+		from := r.From.(*net.UDPAddr).AddrPort()
+		if r.N > 1 { // B's Binding (A's came first)
+			from = netip.AddrPortFrom(from.Addr(), from.Port()+1)
+		}
+		return []fakeReply{{Data: stunMsg(stunMsgBindingResponse, r.TxID, xorAddrAttr(attrXORMappedAddress, from, r.TxID))}}
+	})
+	res := Check(context.Background(), relayOpts(s))
+	if res.Status != probe.StatusHealthy || res.Coverage != probe.CoverageAllocation {
+		t.Fatalf("got %s/%s: %+v", res.Status, res.Coverage, res.Steps)
+	}
+	if !hasStep(res.Steps, "Relay Round-trip", probe.StatusHealthy, "behind NAT") {
+		t.Errorf("steps %+v", res.Steps)
+	}
+}
+
+func TestRelayUnlearnedPeerAddress(t *testing.T) {
+	// TCP target whose UDP fallback port is silent: B's address is assumed
+	// (mapped IP, local port). Only the flag can make a lost token red.
+	silent := newFakeUDPServer(t)
+	orig := peerBindingStreamPort
+	peerBindingStreamPort = int(netip.MustParseAddrPort(silent.addr()).Port())
+	t.Cleanup(func() { peerBindingStreamPort = orig })
+
+	for _, trust := range []bool{false, true} {
+		s := newFakeTCPServer(t)
+		f := newFakeRelay(t, s, "127.0.0.1:0")
+		f.set(func(f *fakeRelay) { f.dropSend = true })
+		s.handle(stunMsgBindingRequest, func(r fakeRequest) []fakeReply {
+			return []fakeReply{{Data: stunMsg(stunMsgBindingResponse, r.TxID, xorAddrAttr(attrXORMappedAddress, netip.MustParseAddrPort(r.From.String()), r.TxID))}}
+		})
+		opts := relayOpts(s)
+		opts.URL = "turn:" + s.addr() + "?transport=tcp"
+		opts.TrustPeerNetwork = trust
+		res := Check(context.Background(), opts)
+		if len(silent.requests(stunMsgBindingRequest)) == 0 {
+			t.Fatal("B's Binding never tried the UDP fallback port")
+		}
+		if trust {
+			if res.Status != probe.StatusDown {
+				t.Errorf("trusted: status = %s, want down: %+v", res.Status, res.Steps)
+			}
+			continue
+		}
+		if res.Status != probe.StatusHealthy || !hasStep(res.Steps, "Relay Round-trip", probe.StatusHealthy, "could not be learned") {
+			t.Errorf("untrusted: got %s: %+v", res.Status, res.Steps)
+		}
+	}
+}
+
+func TestRelayAfterRedirect(t *testing.T) {
+	// 300 → the relay test and B's Binding go to the alternate server.
+	second := newFakeUDPServer(t)
+	newFakeRelay(t, second, "127.0.0.1:0")
+	first := newFakeUDPServer(t)
+	first.handle(stunMsgBindingRequest, bindingEcho)
+	first.handle(stunMsgAllocateRequest, func(r fakeRequest) []fakeReply {
+		return allocErrorFor(r, 300, "Try Alternate", alternateAttr(netip.MustParseAddrPort(second.addr())))
+	})
+	res := Check(context.Background(), relayOpts(first))
+	if res.Status != probe.StatusHealthy || res.Coverage != probe.CoverageRelay {
+		t.Fatalf("got %s/%s: %+v", res.Status, res.Coverage, res.Steps)
+	}
+	if n := len(first.requests(stunMsgBindingRequest)); n != 1 {
+		t.Errorf("first server Bindings = %d, want 1 (A's only)", n)
+	}
+	if n := len(first.requests(stunMsgCreatePermRequest)) + len(first.requests(stunMsgRefreshRequest)); n != 0 {
+		t.Errorf("first server saw %d permission/refresh requests", n)
+	}
+	if n := len(second.requests(stunMsgBindingRequest)); n != 1 {
+		t.Errorf("alternate Bindings = %d, want 1 (B's)", n)
+	}
+	if n := len(second.requests(stunMsgCreatePermRequest)); n != 1 {
+		t.Errorf("alternate CreatePermissions = %d, want 1", n)
+	}
+	if refs := second.requests(stunMsgRefreshRequest); len(refs) != 1 || !refreshLifetimeZero(refs[0]) {
+		t.Errorf("alternate Refresh LIFETIME 0 = %d, want 1", len(refs))
+	}
+}
+
+func TestRelayBlockedAtCheckLevel(t *testing.T) {
+	// CLI default AllowPrivate=true, loopback target: a metadata R is still
+	// refused, nothing is sent to it, and the allocation is released.
+	s := newFakeUDPServer(t)
+	s.handle(stunMsgBindingRequest, bindingEcho)
+	bad := netip.MustParseAddrPort("169.254.169.254:50000")
+	s.handle(stunMsgAllocateRequest, authFlow(func(r fakeRequest, _ int) []fakeReply {
+		return []fakeReply{{Data: stunMsg(stunMsgAllocateSuccess, r.TxID, xorAddrAttr(attrXORRelayedAddress, bad, r.TxID))}}
+	}))
+	s.handle(stunMsgRefreshRequest, refreshOK)
+	peers := spyOnPeers(t)
+	res := Check(context.Background(), relayOpts(s))
+	if res.Status != probe.StatusDown {
+		t.Fatalf("status = %s: %+v", res.Status, res.Steps)
+	}
+	if !hasStep(res.Steps, "Relay Round-trip", probe.StatusDown, "relay advertises private address 169.254.169.254 — check the server's external IP setting") {
+		t.Errorf("steps %+v", res.Steps)
+	}
+	if n := len(peers()); n != 0 {
+		t.Errorf("peer sockets opened = %d", n)
+	}
+	if n := len(s.requests(stunMsgCreatePermRequest)) + len(s.requests(stunMsgSendIndication)); n != 0 {
+		t.Errorf("server saw %d permission/send messages", n)
+	}
+	if refs := s.requests(stunMsgRefreshRequest); len(refs) != 1 || !refreshLifetimeZero(refs[0]) {
+		t.Errorf("Refresh LIFETIME 0 = %d, want 1", len(refs))
 	}
 }
