@@ -1,6 +1,7 @@
 package turn
 
 import (
+	"crypto/tls"
 	"encoding/binary"
 	"io"
 	"net"
@@ -73,6 +74,20 @@ func newFakeTCPServer(t *testing.T) *fakeServer {
 		t.Fatal(err)
 	}
 	s := &fakeServer{t: t, ln: ln, handlers: map[uint16]fakeHandler{}}
+	s.wg.Add(1)
+	go s.acceptTCP()
+	t.Cleanup(s.close)
+	return s
+}
+
+// newFakeTLSServer is newFakeTCPServer behind TLS with cfg.
+func newFakeTLSServer(t *testing.T, cfg *tls.Config) *fakeServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &fakeServer{t: t, ln: tls.NewListener(ln, cfg), handlers: map[uint16]fakeHandler{}}
 	s.wg.Add(1)
 	go s.acceptTCP()
 	t.Cleanup(s.close)

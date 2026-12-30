@@ -3,8 +3,10 @@ package turn
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -136,16 +138,14 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 	res.TotalRTTMs = bindRTT
 	res.Steps = append(res.Steps, probe.StepResult{Name: "STUN Binding", Status: probe.StatusHealthy, Code: "200 OK", Message: bindMsg, RTTMs: bindRTT})
 
-	// Step 4: TURN Allocate probe (for turn:/turns: endpoints)
+	// Step 4: TURN Allocate (for turn:/turns: endpoints), then release.
+	var redirect string
 	if parsed.Scheme == "turn" || parsed.Scheme == "turns" {
-		step, relay := probeTURNAllocate(tx, opts.Username, opts.Credential)
-		if relay != "" {
-			res.RelayIP = relay
-		}
-		res.Steps = append(res.Steps, step)
-		if relay != "" {
-			res.Coverage = probe.CoverageAllocation
-		}
+		steps, cov, relay, note := runAllocation(ctx, tx, addr, parsed, opts)
+		res.Steps = append(res.Steps, steps...)
+		res.Coverage = cov
+		res.RelayIP = relay
+		redirect = note
 	} else {
 		res.Coverage = probe.CoverageFull
 	}
@@ -159,15 +159,22 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 	default:
 		res.Summary = fmt.Sprintf("%s unreachable via %s", res.Target, res.Transport)
 	}
+	if redirect != "" {
+		res.Summary += " (" + redirect + ")"
+	}
 	res.DurationMs = time.Since(start).Milliseconds()
 	return res
 }
+
+// tlsRootCAs overrides the system roots for TLS dials; nil (the default) uses
+// the system pool. Tests set it.
+var tlsRootCAs *x509.CertPool
 
 func dialTransport(ctx context.Context, parsed ParsedURL, dialAddr string, timeout time.Duration) (net.Conn, *probe.StepResult, *int, error) {
 	d := &net.Dialer{Timeout: timeout}
 	if parsed.Transport == "tls" {
 		tlsStart := time.Now()
-		tlsCfg := &tls.Config{ServerName: parsed.Host, MinVersion: tls.VersionTLS12}
+		tlsCfg := &tls.Config{ServerName: parsed.Host, MinVersion: tls.VersionTLS12, RootCAs: tlsRootCAs}
 		tlsConn, err := (&tls.Dialer{NetDialer: d, Config: tlsCfg}).DialContext(ctx, "tcp", dialAddr)
 		tlsRTT := time.Since(tlsStart).Milliseconds()
 		if err != nil {
@@ -197,77 +204,59 @@ func dialTransport(ctx context.Context, parsed ParsedURL, dialAddr string, timeo
 	return conn, nil, nil, err
 }
 
-func probeTURNAllocate(tx *txn, username, credential string) (probe.StepResult, string) {
-	allocStart := time.Now()
-	allocAttrs := []stunAttr{{typ: attrRequestedTransport, val: []byte{17, 0, 0, 0}}}
-	allocReq, allocTxID := buildRequest(stunMsgAllocateRequest, allocAttrs, nil)
-	aType, aAttrs, err := tx.do(allocReq, allocTxID)
-	allocRTT := time.Since(allocStart).Milliseconds()
-	if err != nil {
-		return probe.StepResult{Name: "TURN Allocate", Status: probe.StatusWarn, Message: err.Error(), RTTMs: allocRTT}, ""
+// runAllocation runs allocate on tx, follows one 300 Try Alternate on a new
+// connection, and releases any allocation obtained. note is "redirected to X"
+// when a redirect was followed.
+func runAllocation(ctx context.Context, tx *txn, target netip.Addr, parsed ParsedURL, opts Options) (steps []probe.StepResult, cov probe.Coverage, relayIP, note string) {
+	var c *creds
+	if opts.Username != "" || opts.Credential != "" {
+		c = &creds{username: opts.Username, password: opts.Credential}
 	}
-	if aType == stunMsgAllocateSuccess {
-		relay, _ := parseXORAddress(aAttrs[attrXORRelayedAddress], allocTxID)
-		return probe.StepResult{Name: "TURN Allocate", Status: probe.StatusHealthy, Code: "OK", Message: fmt.Sprintf("Relay allocated (%s)", relay), RTTMs: allocRTT}, relay
-	}
-	if aType == stunMsgAllocateError {
-		code, reason := parseErrorCode(aAttrs[attrErrorCode])
-		if code == 401 {
-			if username == "" && credential == "" {
-				return probe.StepResult{
-					Name:    "TURN Allocate",
-					Status:  probe.StatusHealthy,
-					Code:    "401 AUTH",
-					Message: "401 Unauthorized challenge received — TURN auth is active and reachable",
-					RTTMs:   allocRTT,
-				}, ""
-			}
-			// Perform RFC 5766 authenticated Allocate retry with REALM + NONCE + HMAC-SHA1.
-			realm := string(aAttrs[attrRealm])
-			nonce := string(aAttrs[attrNonce])
-			if realm == "" || nonce == "" {
-				return probe.StepResult{
-					Name:    "TURN Allocate",
-					Status:  probe.StatusWarn,
-					Code:    "401 AUTH",
-					Message: "401 challenge missing REALM/NONCE — cannot complete credential check",
-					RTTMs:   allocRTT,
-				}, ""
-			}
-			c := &creds{username: username, password: credential, realm: realm, nonce: nonce}
-			authReq, authTxID := buildRequest(stunMsgAllocateRequest, allocAttrs, c)
-			rType, rAttrs, err := tx.do(authReq, authTxID)
-			totalRTT := time.Since(allocStart).Milliseconds()
-			if err != nil {
-				return probe.StepResult{Name: "TURN Allocate", Status: probe.StatusDown, Message: err.Error(), RTTMs: totalRTT}, ""
-			}
-			if rType == stunMsgAllocateSuccess {
-				relay, _ := parseXORAddress(rAttrs[attrXORRelayedAddress], authTxID)
-				return probe.StepResult{
-					Name:    "TURN Allocate",
-					Status:  probe.StatusHealthy,
-					Code:    "OK",
-					Message: fmt.Sprintf("Authenticated relay allocated (%s)", relay),
-					RTTMs:   totalRTT,
-				}, relay
-			}
-			rCode, rReason := parseErrorCode(rAttrs[attrErrorCode])
-			return probe.StepResult{
-				Name:    "TURN Allocate",
-				Status:  probe.StatusDown,
-				Code:    strconv.Itoa(rCode),
-				Message: fmt.Sprintf("TURN auth failed (%d: %s)", rCode, rReason),
-				RTTMs:   totalRTT,
-			}, ""
+	alloc, step, cov, alt := allocate(tx, addrFamily(target), c)
+	steps = append(steps, step)
+	if alt != nil {
+		note = "redirected to " + alt.String()
+		altTx, altSteps := dialAlternate(ctx, parsed, *alt, opts)
+		steps = append(steps, altSteps...)
+		if altTx == nil {
+			return steps, probe.CoverageReachability, "", note
 		}
-		return probe.StepResult{Name: "TURN Allocate", Status: probe.StatusWarn, Code: strconv.Itoa(code), Message: fmt.Sprintf("TURN error %d: %s", code, reason), RTTMs: allocRTT}, ""
+		defer altTx.conn.Close()
+		tx = altTx
+		var again *netip.AddrPort
+		alloc, step, cov, again = allocate(tx, addrFamily(alt.Addr()), c)
+		if again != nil {
+			step.Status = probe.StatusDown
+			step.Message = fmt.Sprintf("alternate server redirected again (to %s); only one redirect is followed", again)
+		}
+		steps = append(steps, step)
 	}
-	return probe.StepResult{Name: "TURN Allocate", Status: probe.StatusWarn, Message: "unexpected TURN response", RTTMs: allocRTT}, ""
+	// TODO(v0.4.0 Task 4): run the relay round-trip on alloc before releasing.
+	if alloc != nil {
+		if alloc.relayed.IsValid() {
+			relayIP = alloc.relayed.String()
+		}
+		steps = append(steps, release(tx, alloc))
+	}
+	return steps, cov, relayIP, note
 }
 
+// addrFamily is the REQUESTED-ADDRESS-FAMILY value for a.
+func addrFamily(a netip.Addr) byte {
+	if a.Unmap().Is4() {
+		return 0x01
+	}
+	return 0x02
+}
+
+// overallStatus is the worst step status; the Release Allocation step is a
+// note and never changes the verdict.
 func overallStatus(steps []probe.StepResult) probe.Status {
 	hasWarn := false
 	for _, s := range steps {
+		if s.Name == stepRelease {
+			continue
+		}
 		if s.Status == probe.StatusDown {
 			return probe.StatusDown
 		}

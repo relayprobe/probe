@@ -290,33 +290,53 @@ func parseMappedIP(attrs map[uint16][]byte, txID [12]byte) (string, bool) {
 }
 
 func parseXORAddress(v []byte, txID [12]byte) (string, bool) {
-	if len(v) < 8 {
+	ap, ok := parseXORAddrPort(v, txID)
+	if !ok {
 		return "", false
 	}
-	family := v[1]
-	port := binary.BigEndian.Uint16(v[2:4]) ^ uint16(stunMagicCookie>>16)
-	if family == 0x01 {
-		var ip [4]byte
-		var c [4]byte
-		binary.BigEndian.PutUint32(c[:], stunMagicCookie)
-		for i := 0; i < 4; i++ {
-			ip[i] = v[4+i] ^ c[i]
-		}
-		addr := netip.AddrFrom4(ip)
-		return net.JoinHostPort(addr.String(), strconv.Itoa(int(port))), true
+	return ap.String(), true
+}
+
+// parseXORAddrPort decodes an XOR-*-ADDRESS attribute value (RFC 8489 §14.2).
+func parseXORAddrPort(v []byte, txID [12]byte) (netip.AddrPort, bool) {
+	if len(v) < 8 {
+		return netip.AddrPort{}, false
 	}
-	if family == 0x02 && len(v) >= 20 {
-		var ip [16]byte
-		var mask [16]byte
-		binary.BigEndian.PutUint32(mask[0:4], stunMagicCookie)
-		copy(mask[4:16], txID[:])
-		for i := 0; i < 16; i++ {
+	var mask [16]byte
+	binary.BigEndian.PutUint32(mask[0:4], stunMagicCookie)
+	copy(mask[4:16], txID[:])
+	port := binary.BigEndian.Uint16(v[2:4]) ^ uint16(stunMagicCookie>>16)
+	switch {
+	case v[1] == 0x01:
+		var ip [4]byte
+		for i := range ip {
 			ip[i] = v[4+i] ^ mask[i]
 		}
-		addr := netip.AddrFrom16(ip)
-		return net.JoinHostPort(addr.String(), strconv.Itoa(int(port))), true
+		return netip.AddrPortFrom(netip.AddrFrom4(ip), port), true
+	case v[1] == 0x02 && len(v) >= 20:
+		var ip [16]byte
+		for i := range ip {
+			ip[i] = v[4+i] ^ mask[i]
+		}
+		return netip.AddrPortFrom(netip.AddrFrom16(ip), port), true
 	}
-	return "", false
+	return netip.AddrPort{}, false
+}
+
+// parseAddrPort decodes a plain MAPPED-ADDRESS-format attribute value, as
+// used by ALTERNATE-SERVER (RFC 8489 §14.1, §14.15).
+func parseAddrPort(v []byte) (netip.AddrPort, bool) {
+	if len(v) < 8 {
+		return netip.AddrPort{}, false
+	}
+	port := binary.BigEndian.Uint16(v[2:4])
+	switch {
+	case v[1] == 0x01:
+		return netip.AddrPortFrom(netip.AddrFrom4([4]byte(v[4:8])), port), true
+	case v[1] == 0x02 && len(v) >= 20:
+		return netip.AddrPortFrom(netip.AddrFrom16([16]byte(v[4:20])), port), true
+	}
+	return netip.AddrPort{}, false
 }
 
 func parseErrorCode(v []byte) (int, string) {
