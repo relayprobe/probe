@@ -63,3 +63,16 @@ func TestDefaultTimeout(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderHumanStripsControlCharacters(t *testing.T) {
+	out := render(probe.CheckResult{
+		Kind: "turn", Status: probe.StatusDown, Target: "turn:x\x1b]0;pwn\x07", Summary: "s\x1b[31m\u202e",
+		Steps:     []probe.StepResult{{Name: "TURN Allocate", Message: "reason\x1b[2J\x9b"}},
+		Addresses: []probe.AddressResult{{IP: "1.2.3.4", Message: "m\x1b[0m"}},
+	})
+	for _, bad := range []string{"\x1b", "\x07", "\x9b", "\u202e"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("output contains %q: %q", bad, out)
+		}
+	}
+}

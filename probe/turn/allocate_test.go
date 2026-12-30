@@ -268,6 +268,21 @@ func TestAllocateGrading(t *testing.T) {
 	}
 }
 
+func TestAllocateCleansReason(t *testing.T) {
+	for _, tc := range []struct{ code int }{{403}, {486}, {599}} {
+		s := newFakeUDPServer(t)
+		reason := "evil\x1b[31m\u202e" + strings.Repeat("x", 300)
+		s.handle(stunMsgAllocateRequest, func(r fakeRequest) []fakeReply { return allocErrorFor(r, tc.code, reason) })
+		_, step, _, _ := allocate(newTxn(t, s, time.Second), 0x01, nil)
+		if strings.ContainsAny(step.Message, "\x1b\u202e") {
+			t.Errorf("%d: control runes in %q", tc.code, step.Message)
+		}
+		if strings.Count(step.Message, "x") > maxReasonRunes {
+			t.Errorf("%d: reason not capped (%d runes)", tc.code, len([]rune(step.Message)))
+		}
+	}
+}
+
 func TestAllocateRequestedFamily(t *testing.T) {
 	for _, fam := range []byte{0x01, 0x02} {
 		s := newFakeUDPServer(t)
@@ -396,7 +411,11 @@ func TestReleaseStaleNonceAndFailures(t *testing.T) {
 		if h != nil {
 			s.handle(stunMsgRefreshRequest, h)
 		}
+		begin := time.Now()
 		step := release(newTxn(t, s, 600*time.Millisecond), a())
+		if el := time.Since(begin); el > 600*time.Millisecond+250*time.Millisecond {
+			t.Errorf("%s: release took %v, beyond budget + 250 ms", name, el)
+		}
 		if step.Name != "Release Allocation" || step.Status != probe.StatusWarn {
 			t.Errorf("%s: release step %+v, want warn", name, step)
 		}
@@ -432,6 +451,18 @@ func TestNoCredentialLeak(t *testing.T) {
 			if rs := release(tx, a); strings.Contains(rs.Message, testPassword) {
 				t.Errorf("%s: release step leaks password: %+v", row.name, rs)
 			}
+		}
+	}
+
+	// A password that is a word of our own wording is not "redacted" out of it.
+	for _, pw := range []string{"relay", "auth", "open", "server"} {
+		s := newFakeUDPServer(t)
+		s.handle(stunMsgAllocateRequest, authFlow(func(r fakeRequest, _ int) []fakeReply { return allocSuccessFor(r) }))
+		s.handle(stunMsgRefreshRequest, refreshOK)
+		tx := newTxn(t, s, time.Second)
+		_, step, _, _ := allocate(tx, 0x01, &creds{username: testUser, password: pw})
+		if strings.Contains(step.Message, "[redacted]") {
+			t.Errorf("password %q mangled our message: %q", pw, step.Message)
 		}
 	}
 
@@ -491,6 +522,24 @@ func TestTryAlternate(t *testing.T) {
 		}
 	})
 
+	t.Run("open relay ignoring Refresh stays within Timeout + 250 ms", func(t *testing.T) {
+		s := newFakeUDPServer(t)
+		s.handle(stunMsgBindingRequest, bindingOK(mapped))
+		s.handle(stunMsgAllocateRequest, allocSuccessFor) // no Refresh handler
+		const timeout = time.Second
+		begin := time.Now()
+		res := Check(context.Background(), Options{URL: "turn:" + s.addr(), Timeout: timeout, AllowPrivate: true})
+		if el := time.Since(begin); el > timeout+250*time.Millisecond {
+			t.Errorf("Check took %v, want ≤ %v", el, timeout+250*time.Millisecond)
+		}
+		if res.Status != probe.StatusWarn || res.Coverage != probe.CoverageAllocation {
+			t.Errorf("got %s/%s; the failed release must not change the verdict: %+v", res.Status, res.Coverage, res.Steps)
+		}
+		if !hasStep(res.Steps, "Release Allocation", probe.StatusWarn, "release not confirmed") {
+			t.Errorf("want a warn release step: %+v", res.Steps)
+		}
+	})
+
 	t.Run("second redirect is not followed", func(t *testing.T) {
 		alt := newFakeUDPServer(t)
 		first := newFakeUDPServer(t)
@@ -514,14 +563,25 @@ func TestTryAlternate(t *testing.T) {
 
 	t.Run("blocked alternate", func(t *testing.T) {
 		parsed := ParsedURL{Scheme: "turn", Host: "turn.example.com", Port: 3478, Transport: "udp"}
-		for _, ip := range []string{"10.0.0.1:3478", "169.254.169.254:3478", "127.0.0.1:3478"} {
-			tx, steps := dialAlternate(context.Background(), parsed, netip.MustParseAddrPort(ip), Options{AllowPrivate: false, Timeout: time.Second})
+		public, loopback := netip.MustParseAddr("8.8.8.8"), netip.MustParseAddr("127.0.0.1")
+		for _, tc := range []struct {
+			original     netip.Addr
+			alt          string
+			allowPrivate bool
+		}{
+			{public, "10.0.0.1:3478", false},
+			{public, "127.0.0.1:3478", false},
+			{public, "10.0.0.1:3478", true}, // AllowPrivate does not let a public server point inward
+			{public, "169.254.169.254:3478", true},
+			{loopback, "169.254.169.254:3478", true}, // link-local / metadata: always refused
+		} {
+			tx, steps := dialAlternate(context.Background(), parsed, tc.original, netip.MustParseAddrPort(tc.alt), Options{AllowPrivate: tc.allowPrivate, Timeout: time.Second})
 			if tx != nil {
-				t.Errorf("%s: dialed a blocked alternate", ip)
+				t.Errorf("%v → %s: dialed a blocked alternate", tc.original, tc.alt)
 				tx.conn.Close()
 			}
-			if len(steps) != 1 || steps[0].Status != probe.StatusDown || !strings.Contains(steps[0].Message, ip) {
-				t.Errorf("%s: steps %+v", ip, steps)
+			if len(steps) != 1 || steps[0].Status != probe.StatusDown || !strings.Contains(steps[0].Message, tc.alt) {
+				t.Errorf("%v → %s: steps %+v", tc.original, tc.alt, steps)
 			}
 		}
 	})

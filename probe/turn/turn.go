@@ -216,7 +216,7 @@ func runAllocation(ctx context.Context, tx *txn, target netip.Addr, parsed Parse
 	steps = append(steps, step)
 	if alt != nil {
 		note = "redirected to " + alt.String()
-		altTx, altSteps := dialAlternate(ctx, parsed, *alt, opts)
+		altTx, altSteps := dialAlternate(ctx, parsed, target, *alt, opts)
 		steps = append(steps, altSteps...)
 		if altTx == nil {
 			return steps, probe.CoverageReachability, "", note

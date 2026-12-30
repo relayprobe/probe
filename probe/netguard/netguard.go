@@ -73,6 +73,47 @@ func IsBlockedAddr(addr netip.Addr) bool {
 	return false
 }
 
+// alwaysBlockedPrefixes are refused even with allowPrivate: link-local
+// (incl. cloud metadata 169.254.169.254) and the AWS IPv6 metadata address.
+var alwaysBlockedPrefixes = mustParsePrefixes([]string{
+	"169.254.0.0/16",
+	"fe80::/10",
+	"fd00:ec2::254/128",
+})
+
+// AllowServerSupplied decides whether the probe may send to addr, an address
+// a server told it to use (ALTERNATE-SERVER, XOR-RELAYED-ADDRESS, SRV target)
+// while probing original (the target's resolved, already-vetted IP).
+//
+// Public addresses are allowed. A private or reserved addr is allowed only when
+// allowPrivate is set AND original is itself private or reserved, so a public
+// server cannot point the probe inward even where private targets are
+// permitted (e.g. the CLI). Link-local, metadata, unspecified, multicast and
+// broadcast addresses are always refused. Errors wrap ErrBlockedIP.
+func AllowServerSupplied(addr, original netip.Addr, allowPrivate bool) error {
+	addr = addr.WithZone("").Unmap()
+	original = original.WithZone("").Unmap()
+	if !addr.IsValid() {
+		return fmt.Errorf("%w: invalid address", ErrBlockedIP)
+	}
+	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() ||
+		addr.IsUnspecified() || addr == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
+		return fmt.Errorf("%w: %s", ErrBlockedIP, addr)
+	}
+	for _, p := range alwaysBlockedPrefixes {
+		if p.Contains(addr) {
+			return fmt.Errorf("%w: %s", ErrBlockedIP, addr)
+		}
+	}
+	if !IsBlockedAddr(addr) {
+		return nil
+	}
+	if allowPrivate && IsBlockedAddr(original) {
+		return nil
+	}
+	return fmt.Errorf("%w: %s (server-supplied, target %s)", ErrBlockedIP, addr, original)
+}
+
 // Resolver allows tests to inject deterministic DNS results.
 type Resolver interface {
 	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)

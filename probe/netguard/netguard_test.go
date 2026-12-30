@@ -101,3 +101,39 @@ func TestResolvePublicIP(t *testing.T) {
 		t.Fatalf("expected zone-stripped 2606:4700:4700::1111, got %v err=%v", got, err)
 	}
 }
+
+func TestAllowServerSupplied(t *testing.T) {
+	ip := netip.MustParseAddr
+	cases := []struct {
+		addr, original string
+		allowPrivate   bool
+		ok             bool
+	}{
+		{"8.8.4.4", "8.8.8.8", false, true},       // public → public
+		{"8.8.4.4", "127.0.0.1", true, true},      // private → public
+		{"10.0.0.1", "8.8.8.8", true, false},      // public target redirecting to RFC1918, even with AllowPrivate
+		{"127.0.0.1", "8.8.8.8", true, false},     // public → loopback
+		{"127.0.0.2", "127.0.0.1", true, true},    // loopback → loopback (LAN / tests)
+		{"10.0.0.1", "192.168.1.5", true, true},   // private → private
+		{"10.0.0.1", "192.168.1.5", false, false}, // private needs AllowPrivate
+		{"169.254.169.254", "127.0.0.1", true, false},
+		{"169.254.1.1", "10.0.0.1", true, false},
+		{"fe80::1", "::1", true, false},
+		{"fd00:ec2::254", "fd00::1", true, false}, // AWS IPv6 metadata
+		{"::ffff:169.254.169.254", "127.0.0.1", true, false},
+		{"0.0.0.0", "127.0.0.1", true, false},
+		{"224.0.0.1", "127.0.0.1", true, false},
+	}
+	for _, tc := range cases {
+		err := AllowServerSupplied(ip(tc.addr), ip(tc.original), tc.allowPrivate)
+		if (err == nil) != tc.ok {
+			t.Errorf("AllowServerSupplied(%s, %s, %v) = %v, want ok=%v", tc.addr, tc.original, tc.allowPrivate, err, tc.ok)
+		}
+		if err != nil && !errors.Is(err, ErrBlockedIP) {
+			t.Errorf("%s: error %v does not wrap ErrBlockedIP", tc.addr, err)
+		}
+	}
+	if err := AllowServerSupplied(netip.Addr{}, ip("8.8.8.8"), true); err == nil {
+		t.Error("invalid address allowed")
+	}
+}

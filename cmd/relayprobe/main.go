@@ -101,12 +101,14 @@ func printResult(res probe.CheckResult, jsonOut bool) error {
 }
 
 func renderHuman(w io.Writer, res probe.CheckResult) {
-	_, _ = fmt.Fprintf(w, "[%s] %s (%s) — %s (%d ms)\n", res.Status, res.Target, res.Transport, res.Summary, res.DurationMs)
+	// Results can carry server-supplied text: strip terminal control characters.
+	c := func(s string) string { return probe.CleanText(s, 0) }
+	_, _ = fmt.Fprintf(w, "[%s] %s (%s) — %s (%d ms)\n", res.Status, c(res.Target), c(res.Transport), c(res.Summary), res.DurationMs)
 	for _, s := range res.Steps {
-		_, _ = fmt.Fprintf(w, "  - %-16s [%-7s] %s (%d ms)\n", s.Name, s.Status, s.Message, s.RTTMs)
+		_, _ = fmt.Fprintf(w, "  - %-16s [%-7s] %s (%d ms)\n", c(s.Name), s.Status, c(s.Message), s.RTTMs)
 	}
 	for _, a := range res.Addresses {
-		_, _ = fmt.Fprintf(w, "  * %-39s [%-7s] %s\n", a.IP, a.Status, a.Message)
+		_, _ = fmt.Fprintf(w, "  * %-39s [%-7s] %s\n", c(a.IP), a.Status, c(a.Message))
 	}
 	switch res.Coverage {
 	case probe.CoverageRelay:

@@ -46,7 +46,7 @@ func allocate(t *txn, family byte, c *creds) (alloc *allocation, step probe.Step
 		password = c.password
 	}
 	mk := func(status probe.Status, code, msg string) probe.StepResult {
-		return probe.StepResult{Name: stepAllocate, Status: status, Code: code, Message: redact(msg, password), RTTMs: time.Since(start).Milliseconds()}
+		return probe.StepResult{Name: stepAllocate, Status: status, Code: code, Message: msg, RTTMs: time.Since(start).Milliseconds()}
 	}
 	reach := probe.CoverageReachability
 
@@ -57,7 +57,7 @@ func allocate(t *txn, family byte, c *creds) (alloc *allocation, step probe.Step
 
 	msgType, resp, txID, err := doAllocate(t, attrs, nil)
 	if err != nil {
-		return nil, mk(notAnswering(err)), reach, nil
+		return nil, mk(notAnswering(err, password)), reach, nil
 	}
 	if msgType == stunMsgAllocateSuccess {
 		a, ok := newAllocation(resp, txID, nil)
@@ -68,6 +68,7 @@ func allocate(t *txn, family byte, c *creds) (alloc *allocation, step probe.Step
 	}
 
 	code, reason := parseErrorCode(resp[attrErrorCode])
+	reason = serverText(reason, password)
 	if code != 401 {
 		st, code, msg, alt := gradeAllocateError(code, reason, resp)
 		return nil, mk(st, code, msg), reach, alt
@@ -84,7 +85,7 @@ func allocate(t *txn, family byte, c *creds) (alloc *allocation, step probe.Step
 	for attempt := 0; ; attempt++ {
 		msgType, resp, txID, err = doAllocate(t, attrs, ac)
 		if err != nil {
-			return nil, mk(notAnswering(err)), reach, nil
+			return nil, mk(notAnswering(err, password)), reach, nil
 		}
 		if msgType == stunMsgAllocateSuccess {
 			a, ok := newAllocation(resp, txID, ac)
@@ -94,6 +95,7 @@ func allocate(t *txn, family byte, c *creds) (alloc *allocation, step probe.Step
 			return a, mk(probe.StatusHealthy, "OK", fmt.Sprintf("Authenticated relay allocated (%s)", a.relayed)), probe.CoverageAllocation, nil
 		}
 		code, reason = parseErrorCode(resp[attrErrorCode])
+		reason = serverText(reason, password)
 		if code == 438 && attempt == 0 {
 			refreshChallenge(ac, resp)
 			continue
@@ -146,11 +148,11 @@ func gradeAllocateError(code int, reason string, resp map[uint16][]byte) (probe.
 	return probe.StatusDown, strconv.Itoa(code), fmt.Sprintf("Allocate rejected (%d %s)", code, reason), nil
 }
 
-func notAnswering(err error) (probe.Status, string, string) {
+func notAnswering(err error, password string) (probe.Status, string, string) {
 	if isTimeout(err) {
 		return probe.StatusDown, "TIMEOUT", "TURN service not answering (no Allocate response before deadline)"
 	}
-	return probe.StatusDown, "ERROR", fmt.Sprintf("TURN service not answering (%v)", err)
+	return probe.StatusDown, "ERROR", fmt.Sprintf("TURN service not answering (%s)", redact(err.Error(), password))
 }
 
 // refreshChallenge applies the NONCE (and REALM, if sent) of a 438 response.
@@ -178,7 +180,7 @@ func release(t *txn, a *allocation) probe.StepResult {
 		password = a.creds.password
 	}
 	mk := func(status probe.Status, code, msg string) probe.StepResult {
-		return probe.StepResult{Name: stepRelease, Status: status, Code: code, Message: redact(msg, password), RTTMs: time.Since(start).Milliseconds()}
+		return probe.StepResult{Name: stepRelease, Status: status, Code: code, Message: msg, RTTMs: time.Since(start).Milliseconds()}
 	}
 	expiry := fmt.Sprintf("the server frees it when its lifetime (%d s) expires", a.lifetime)
 
@@ -191,12 +193,13 @@ func release(t *txn, a *allocation) probe.StepResult {
 			if isTimeout(err) {
 				code = "TIMEOUT"
 			}
-			return mk(probe.StatusWarn, code, fmt.Sprintf("release not confirmed (%v); %s", err, expiry))
+			return mk(probe.StatusWarn, code, fmt.Sprintf("release not confirmed (%s); %s", redact(err.Error(), password), expiry))
 		}
 		if msgType == stunMsgRefreshSuccess {
 			return mk(probe.StatusHealthy, "OK", "Allocation released")
 		}
 		code, reason := parseErrorCode(resp[attrErrorCode])
+		reason = serverText(reason, password)
 		if code == 438 && attempt == 0 && a.creds != nil {
 			refreshChallenge(a.creds, resp)
 			continue
@@ -206,12 +209,12 @@ func release(t *txn, a *allocation) probe.StepResult {
 }
 
 // dialAlternate opens a connection to a 300 Try Alternate server. The address
-// passes netguard unless AllowPrivate; TLS verifies parsed.Host (the original
+// must pass netguard.AllowServerSupplied against original (the target IP); TLS verifies parsed.Host (the original
 // hostname), not the alternate's IP. On failure tx is nil and steps explain.
-func dialAlternate(ctx context.Context, parsed ParsedURL, alt netip.AddrPort, opts Options) (*txn, []probe.StepResult) {
+func dialAlternate(ctx context.Context, parsed ParsedURL, original netip.Addr, alt netip.AddrPort, opts Options) (*txn, []probe.StepResult) {
 	ip := alt.Addr().WithZone("").Unmap()
 	alt = netip.AddrPortFrom(ip, alt.Port())
-	if !opts.AllowPrivate && netguard.IsBlockedAddr(ip) {
+	if err := netguard.AllowServerSupplied(ip, original, opts.AllowPrivate); err != nil {
 		return nil, []probe.StepResult{{Name: stepAlternate, Status: probe.StatusDown, Code: "BLOCKED",
 			Message: fmt.Sprintf("alternate server %s is not allowed (private or reserved range)", alt)}}
 	}
@@ -231,10 +234,20 @@ func dialAlternate(ctx context.Context, parsed ParsedURL, alt netip.AddrPort, op
 	return &txn{conn: conn, udp: parsed.Transport == "udp", deadline: deadline}, steps
 }
 
-// redact removes the password from a message built from server-supplied text.
-func redact(msg, password string) string {
+// maxReasonRunes caps a server-supplied reason phrase (RFC 8489 §14.8: < 128 characters).
+const maxReasonRunes = 127
+
+// serverText makes a server-supplied string (e.g. an ERROR-CODE reason) safe
+// for a message: control and bidi runes dropped, length capped, password removed.
+func serverText(s, password string) string {
+	return redact(probe.CleanText(s, maxReasonRunes), password)
+}
+
+// redact removes the password from text that did not come from us (reason
+// phrases, errors). Our own wording is never redacted.
+func redact(text, password string) string {
 	if password == "" {
-		return msg
+		return text
 	}
-	return strings.ReplaceAll(msg, password, "[redacted]")
+	return strings.ReplaceAll(text, password, "[redacted]")
 }
