@@ -39,7 +39,8 @@ type txn struct {
 	stream      []byte        // stream bytes read but not yet framed
 }
 
-// do sends req and returns the first success/error response carrying txID.
+// do sends req and returns the first success/error response carrying txID
+// for the request's method.
 // Messages with other transaction IDs or an invalid header are discarded;
 // Data indications are queued for nextIndication. On UDP the request is
 // retransmitted with RTO 500 ms doubling, never past the deadline.
@@ -52,6 +53,10 @@ func (t *txn) do(req []byte, txID [12]byte) (msgType uint16, attrs map[uint16][]
 	}
 	if err := t.send(req); err != nil {
 		return 0, nil, err
+	}
+	var reqMethod uint16
+	if len(req) >= 2 {
+		reqMethod = stunMethod(binary.BigEndian.Uint16(req[0:2]))
 	}
 	rto := stunInitialRTO
 	nextSend := time.Now().Add(rto)
@@ -66,7 +71,7 @@ func (t *txn) do(req []byte, txID [12]byte) (msgType uint16, attrs map[uint16][]
 			switch {
 			case m.msgType == stunMsgDataIndication:
 				t.enqueue(m)
-			case m.txID == txID && isSTUNResponse(m.msgType):
+			case m.txID == txID && isSTUNResponse(m.msgType) && stunMethod(m.msgType) == reqMethod:
 				return m.msgType, m.attrs, nil
 			}
 			continue
@@ -153,11 +158,17 @@ func (t *txn) readPacket(until time.Time) ([]byte, error) {
 			t.buf = make([]byte, udpBufSize)
 		}
 		_ = t.conn.SetReadDeadline(until)
-		n, err := t.conn.Read(t.buf)
-		if err != nil {
-			return nil, err
+		for {
+			n, err := t.conn.Read(t.buf)
+			if err != nil {
+				return nil, err
+			}
+			// Cheap header checks before allocating, so junk floods cost nothing.
+			if n < 20 || t.buf[0]&0xC0 != 0 || binary.BigEndian.Uint32(t.buf[4:8]) != stunMagicCookie {
+				continue
+			}
+			return append([]byte(nil), t.buf[:n]...), nil
 		}
-		return append([]byte(nil), t.buf[:n]...), nil
 	}
 
 	for {
@@ -186,6 +197,11 @@ func (t *txn) readPacket(until time.Time) ([]byte, error) {
 			return nil, err
 		}
 	}
+}
+
+// stunMethod strips the class bits (0x0110) from a message type.
+func stunMethod(msgType uint16) uint16 {
+	return msgType & 0xFEEF
 }
 
 // isSTUNResponse reports whether msgType is a success or error response class.

@@ -376,3 +376,78 @@ func TestTxnReturnsErrorResponse(t *testing.T) {
 		t.Fatalf("ERROR-CODE = %d %q", code, reason)
 	}
 }
+
+func TestTxnStreamReassemblesSplitFrames(t *testing.T) {
+	s := newFakeTCPServer(t)
+	s.handle(stunMsgBindingRequest, func(r fakeRequest) []fakeReply {
+		m := stunMsg(stunMsgBindingResponse, r.TxID, xorAddrAttr(attrXORMappedAddress, testMapped, r.TxID))
+		const gap = 20 * time.Millisecond
+		return []fakeReply{
+			{Data: m[:10]},
+			{Delay: gap, Data: m[10:20]},
+			{Delay: gap, Data: m[20:24]},
+			{Delay: gap, Data: m[24:]},
+		}
+	})
+	tx := newTestTxn(t, s, 2*time.Second)
+
+	req, id := buildRequest(stunMsgBindingRequest, nil, nil)
+	typ, attrs, err := tx.do(req, id)
+	if err != nil || typ != stunMsgBindingResponse {
+		t.Fatalf("do = (%#x, %v), want Binding success from split frame", typ, err)
+	}
+	if got, _ := parseXORAddress(attrs[attrXORMappedAddress], id); got != testMapped.String() {
+		t.Fatalf("mapped = %q", got)
+	}
+}
+
+func TestTxnStreamDeadlineMidFrameNoDesync(t *testing.T) {
+	s := newFakeTCPServer(t)
+	s.handle(stunMsgBindingRequest, func(r fakeRequest) []fakeReply {
+		if r.N == 1 {
+			// Half a Data indication, then the rest after the first deadline.
+			ind := stunMsg(stunMsgDataIndication, otherTxID(r.TxID), stunAttr{typ: attrData, val: []byte("split-frame-data")})
+			return []fakeReply{{Data: ind[:26]}, {Delay: 500 * time.Millisecond, Data: ind[26:]}}
+		}
+		return bindingOK(testMapped)(r)
+	})
+	c := dialFake(t, s)
+	tx := &txn{conn: c, deadline: time.Now().Add(200 * time.Millisecond)}
+
+	req1, id1 := buildRequest(stunMsgBindingRequest, nil, nil)
+	if _, _, err := tx.do(req1, id1); err == nil {
+		t.Fatal("first do: expected deadline error mid-frame")
+	}
+
+	tx.deadline = time.Now().Add(2 * time.Second)
+	req2, id2 := buildRequest(stunMsgBindingRequest, nil, nil)
+	typ, attrs, err := tx.do(req2, id2)
+	if err != nil || typ != stunMsgBindingResponse {
+		t.Fatalf("second do = (%#x, %v), want Binding success (stream desynced?)", typ, err)
+	}
+	if got, _ := parseXORAddress(attrs[attrXORMappedAddress], id2); got != testMapped.String() {
+		t.Fatalf("mapped = %q", got)
+	}
+	_, iattrs, err := tx.nextIndication(time.Now().Add(200 * time.Millisecond))
+	if err != nil || string(iattrs[attrData]) != "split-frame-data" {
+		t.Fatalf("nextIndication = (%q, %v), want the frame completed after the deadline", iattrs[attrData], err)
+	}
+}
+
+func TestTxnDiscardsOtherMethodWithSameTxID(t *testing.T) {
+	s := newFakeUDPServer(t)
+	s.handle(stunMsgAllocateRequest, func(r fakeRequest) []fakeReply {
+		return []fakeReply{
+			{Data: stunMsg(stunMsgRefreshSuccess, r.TxID)},
+			{Data: stunMsg(stunMsgBindingResponse, r.TxID)},
+			{Data: stunMsg(stunMsgAllocateError, r.TxID, errorCodeAttr(401, "Unauthorized"))},
+		}
+	})
+	tx := newTestTxn(t, s, 2*time.Second)
+
+	req, id := buildRequest(stunMsgAllocateRequest, nil, nil)
+	typ, _, err := tx.do(req, id)
+	if err != nil || typ != stunMsgAllocateError {
+		t.Fatalf("do = (%#x, %v), want the Allocate error response, other methods discarded", typ, err)
+	}
+}
