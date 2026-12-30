@@ -283,6 +283,62 @@ func TestAllocateCleansReason(t *testing.T) {
 	}
 }
 
+func TestServerTextRedactsBeforeCap(t *testing.T) {
+	pad := strings.Repeat("x", maxReasonRunes-3)
+	for name, reason := range map[string]string{
+		"padded":           pad + testPassword,
+		"split by ESC":     "bad " + testPassword[:3] + "\x1b" + testPassword[3:],
+		"split by RLO":     "bad " + testPassword[:2] + "\u202e" + testPassword[2:],
+		"padded and split": pad + testPassword[:3] + "\x07" + testPassword[3:],
+	} {
+		got := serverText(reason, testPassword)
+		if strings.Contains(got, testPassword[:3]) {
+			t.Errorf("%s: %q leaks a password prefix", name, got)
+		}
+		if n := len([]rune(got)); n > maxReasonRunes {
+			t.Errorf("%s: %d runes, want ≤ %d", name, n, maxReasonRunes)
+		}
+	}
+}
+
+func TestDialAlternateCleansTLSText(t *testing.T) {
+	// The certificate's CommonName (shown as the issuer in the TLS step) carries
+	// control runes; the step messages must not.
+	pool := x509.NewCertPool()
+	_, cert := testCertWithPool(t, pool, "localhost")
+	key := cert.PrivateKey
+	tmpl := *cert.Leaf
+	tmpl.Subject.CommonName = "evil\x1b[31m\u202eCA"
+	tmpl.RawSubject, tmpl.RawIssuer = nil, nil
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, cert.Leaf.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, _ := x509.ParseCertificate(der)
+	pool = x509.NewCertPool()
+	pool.AddCert(leaf)
+	setTestRootCAs(t, pool)
+	alt := newFakeTLSServer(t, goodOrOther(tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}))
+
+	for _, host := range []string{"localhost", "other.test"} { // success and handshake failure
+		parsed := ParsedURL{Scheme: "turns", Host: host, Port: 5349, Transport: "tls"}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		tx, steps := dialAlternate(ctx, parsed, netip.MustParseAddr("127.0.0.1"), netip.MustParseAddrPort(alt.addr()), Options{AllowPrivate: true, Timeout: time.Second})
+		cancel()
+		if tx != nil {
+			tx.conn.Close()
+		}
+		if len(steps) == 0 {
+			t.Fatalf("%s: no steps", host)
+		}
+		for _, st := range steps {
+			if strings.ContainsAny(st.Message, "\x1b\u202e") {
+				t.Errorf("%s: control runes in %q", host, st.Message)
+			}
+		}
+	}
+}
+
 func TestAllocateRequestedFamily(t *testing.T) {
 	for _, fam := range []byte{0x01, 0x02} {
 		s := newFakeUDPServer(t)

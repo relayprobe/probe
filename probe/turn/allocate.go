@@ -221,12 +221,12 @@ func dialAlternate(ctx context.Context, parsed ParsedURL, original netip.Addr, a
 	conn, tlsStep, _, err := dialTransport(ctx, parsed, alt.String(), opts.Timeout)
 	var steps []probe.StepResult
 	if tlsStep != nil {
-		tlsStep.Message = fmt.Sprintf("alternate %s: %s", alt, tlsStep.Message)
+		tlsStep.Message = fmt.Sprintf("alternate %s: %s", alt, probe.CleanText(tlsStep.Message, maxTLSTextRunes))
 		steps = append(steps, *tlsStep)
 	}
 	if err != nil {
 		if tlsStep == nil {
-			steps = append(steps, probe.StepResult{Name: stepAlternate, Status: probe.StatusDown, Message: fmt.Sprintf("cannot connect to alternate server %s: %v", alt, err)})
+			steps = append(steps, probe.StepResult{Name: stepAlternate, Status: probe.StatusDown, Message: fmt.Sprintf("cannot connect to alternate server %s: %s", alt, probe.CleanText(err.Error(), maxTLSTextRunes))})
 		}
 		return nil, steps
 	}
@@ -234,13 +234,23 @@ func dialAlternate(ctx context.Context, parsed ParsedURL, original netip.Addr, a
 	return &txn{conn: conn, udp: parsed.Transport == "udp", deadline: deadline}, steps
 }
 
-// maxReasonRunes caps a server-supplied reason phrase (RFC 8489 §14.8: < 128 characters).
-const maxReasonRunes = 127
+const (
+	// maxReasonRunes caps a server-supplied reason phrase (RFC 8489 §14.8: < 128 characters).
+	maxReasonRunes = 127
+	// maxTLSTextRunes caps TLS messages that quote certificate fields.
+	maxTLSTextRunes = 256
+)
 
 // serverText makes a server-supplied string (e.g. an ERROR-CODE reason) safe
-// for a message: control and bidi runes dropped, length capped, password removed.
+// for a message: password removed, control and invisible runes dropped,
+// length capped. Redaction runs before and after cleaning (a password split
+// by control runes reassembles when they are dropped) and before the cap (so
+// the cap cannot leave a password prefix behind).
 func serverText(s, password string) string {
-	return redact(probe.CleanText(s, maxReasonRunes), password)
+	s = redact(s, password)
+	s = probe.CleanText(s, 0)
+	s = redact(s, probe.CleanText(password, 0))
+	return probe.CleanText(s, maxReasonRunes)
 }
 
 // redact removes the password from text that did not come from us (reason

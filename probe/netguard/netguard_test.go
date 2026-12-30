@@ -137,3 +137,36 @@ func TestAllowServerSupplied(t *testing.T) {
 		t.Error("invalid address allowed")
 	}
 }
+
+func TestAllowServerSuppliedEmbeddedIPv4(t *testing.T) {
+	ip := netip.MustParseAddr
+	cases := []struct {
+		addr, original string
+		allowPrivate   bool
+		ok             bool
+	}{
+		{"10.0.0.2", "64:ff9b::a00:1", true, true},         // NAT64 of 10.0.0.1 is a private target
+		{"10.0.0.2", "64:ff9b:1::a00:1", true, true},       // local-use NAT64 of 10.0.0.1
+		{"10.0.0.1", "2002:808:808::", true, false},        // 6to4 of public 8.8.8.8 is not private
+		{"10.0.0.1", "64:ff9b::808:808", true, false},      // NAT64 of public 8.8.8.8
+		{"10.0.0.1", "192.0.2.1", true, false},             // TEST-NET: reserved, not private
+		{"10.0.0.1", "240.0.0.1", true, false},             // reserved, not private
+		{"10.0.0.1", "2001::1", true, false},               // Teredo range is not private
+		{"10.0.0.1", "100.64.0.1", true, true},             // CGNAT counts as private
+		{"10.0.0.1", "fd12::1", true, true},                // ULA counts as private
+		{"64:ff9b::a9fe:a9fe", "127.0.0.1", true, false},   // metadata via NAT64
+		{"64:ff9b:1::a9fe:a9fe", "127.0.0.1", true, false}, // metadata via local-use NAT64
+		{"2002:a9fe:a9fe::1", "127.0.0.1", true, false},    // metadata via 6to4
+		{"::a9fe:a9fe", "127.0.0.1", true, false},          // metadata via IPv4-compatible
+		{"::ffff:a9fe:a9fe", "127.0.0.1", true, false},     // metadata via IPv4-mapped
+		{"64:ff9b::a00:2", "8.8.8.8", true, false},         // NAT64 of private from a public target
+		{"2002:a00:1::", "8.8.8.8", true, false},           // 6to4 of private from a public target
+		{"64:ff9b::a00:2", "10.0.0.1", true, true},         // NAT64 of private from a private target
+	}
+	for _, tc := range cases {
+		err := AllowServerSupplied(ip(tc.addr), ip(tc.original), tc.allowPrivate)
+		if (err == nil) != tc.ok {
+			t.Errorf("AllowServerSupplied(%s, %s, %v) = %v, want ok=%v", tc.addr, tc.original, tc.allowPrivate, err, tc.ok)
+		}
+	}
+}

@@ -21,6 +21,9 @@ func TestCleanText(t *testing.T) {
 		{"héllo wörld 🙂", "héllo wörld 🙂", 127},
 		{"🙂🙂🙂🙂", "🙂🙂", 2},
 		{"unlimited", "unlimited", 0},
+		{"a\u2028b\u2029c", "abc", 127},
+		{"z\u200Bw\u200Cn\u200Dj\uFEFFb", "zwnjb", 127},
+		{"tag\U000E0001\U000E0041\U000E007Fs", "tags", 127},
 	}
 	for _, tc := range cases {
 		if got := CleanText(tc.in, tc.max); got != tc.want {

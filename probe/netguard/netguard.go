@@ -85,33 +85,89 @@ var alwaysBlockedPrefixes = mustParsePrefixes([]string{
 // a server told it to use (ALTERNATE-SERVER, XOR-RELAYED-ADDRESS, SRV target)
 // while probing original (the target's resolved, already-vetted IP).
 //
-// Public addresses are allowed. A private or reserved addr is allowed only when
-// allowPrivate is set AND original is itself private or reserved, so a public
-// server cannot point the probe inward even where private targets are
-// permitted (e.g. the CLI). Link-local, metadata, unspecified, multicast and
-// broadcast addresses are always refused. Errors wrap ErrBlockedIP.
+// IPv4 embedded in IPv6 (mapped, compatible, NAT64, 6to4) is decoded from both
+// before classifying. Link-local, metadata, unspecified, multicast and
+// broadcast addresses — raw or decoded — are always refused. Public addresses
+// are allowed. A private or reserved addr is allowed only when allowPrivate is
+// set AND original is a private target (loopback, RFC 1918, ULA, CGNAT; see
+// isPrivateTarget), so a public server cannot point the probe inward even
+// where private targets are permitted (e.g. the CLI). Errors wrap ErrBlockedIP.
 func AllowServerSupplied(addr, original netip.Addr, allowPrivate bool) error {
 	addr = addr.WithZone("").Unmap()
-	original = original.WithZone("").Unmap()
 	if !addr.IsValid() {
 		return fmt.Errorf("%w: invalid address", ErrBlockedIP)
 	}
-	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() ||
-		addr.IsUnspecified() || addr == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
+	decoded := embeddedIPv4(addr)
+	if alwaysRefused(addr) || alwaysRefused(decoded) {
 		return fmt.Errorf("%w: %s", ErrBlockedIP, addr)
 	}
-	for _, p := range alwaysBlockedPrefixes {
-		if p.Contains(addr) {
-			return fmt.Errorf("%w: %s", ErrBlockedIP, addr)
-		}
-	}
-	if !IsBlockedAddr(addr) {
+	if !IsBlockedAddr(addr) && !IsBlockedAddr(decoded) {
 		return nil
 	}
-	if allowPrivate && IsBlockedAddr(original) {
+	if allowPrivate && isPrivateTarget(embeddedIPv4(original.WithZone("").Unmap())) {
 		return nil
 	}
 	return fmt.Errorf("%w: %s (server-supplied, target %s)", ErrBlockedIP, addr, original)
+}
+
+// alwaysRefused reports addresses never acceptable as a server-supplied peer.
+func alwaysRefused(a netip.Addr) bool {
+	if a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsMulticast() ||
+		a.IsUnspecified() || a == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
+		return true
+	}
+	for _, p := range alwaysBlockedPrefixes {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	nat64Prefix      = netip.MustParsePrefix("64:ff9b::/96")
+	nat64LocalPrefix = netip.MustParsePrefix("64:ff9b:1::/48")
+	sixToFourPrefix  = netip.MustParsePrefix("2002::/16")
+	compatPrefix     = netip.MustParsePrefix("::/96")
+)
+
+// embeddedIPv4 returns the IPv4 address embedded in a (IPv4-mapped, IPv4-
+// compatible ::a.b.c.d, NAT64 64:ff9b::/96 and 64:ff9b:1::/48 in the last 32
+// bits, 6to4 2002::/16 in bits 16–47), or a itself.
+func embeddedIPv4(a netip.Addr) netip.Addr {
+	a = a.Unmap()
+	if !a.Is6() {
+		return a
+	}
+	b := a.As16()
+	switch {
+	case nat64Prefix.Contains(a), nat64LocalPrefix.Contains(a):
+		return netip.AddrFrom4([4]byte(b[12:16]))
+	case sixToFourPrefix.Contains(a):
+		return netip.AddrFrom4([4]byte(b[2:6]))
+	case compatPrefix.Contains(a) && !a.IsUnspecified() && !a.IsLoopback():
+		return netip.AddrFrom4([4]byte(b[12:16]))
+	}
+	return a
+}
+
+var privateTargetPrefixes = mustParsePrefixes([]string{
+	"127.0.0.0/8", "::1/128", // loopback
+	"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", // RFC 1918
+	"fc00::/7",      // ULA
+	"100.64.0.0/10", // CGNAT
+})
+
+// isPrivateTarget is the narrow "the operator is probing their own network"
+// predicate: loopback, RFC 1918, ULA, CGNAT. Other reserved or transition
+// ranges never count.
+func isPrivateTarget(a netip.Addr) bool {
+	for _, p := range privateTargetPrefixes {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
 }
 
 // Resolver allows tests to inject deterministic DNS results.

@@ -178,7 +178,7 @@ func dialTransport(ctx context.Context, parsed ParsedURL, dialAddr string, timeo
 		tlsConn, err := (&tls.Dialer{NetDialer: d, Config: tlsCfg}).DialContext(ctx, "tcp", dialAddr)
 		tlsRTT := time.Since(tlsStart).Milliseconds()
 		if err != nil {
-			step := &probe.StepResult{Name: "TLS Handshake", Status: probe.StatusDown, Message: err.Error(), RTTMs: tlsRTT}
+			step := &probe.StepResult{Name: "TLS Handshake", Status: probe.StatusDown, Message: probe.CleanText(err.Error(), maxTLSTextRunes), RTTMs: tlsRTT}
 			return nil, step, nil, err
 		}
 		var step *probe.StepResult
@@ -188,12 +188,13 @@ func dialTransport(ctx context.Context, parsed ParsedURL, dialAddr string, timeo
 			if len(state.PeerCertificates) > 0 {
 				cert := state.PeerCertificates[0]
 				days := int(time.Until(cert.NotAfter).Hours() / 24)
+				issuer := probe.CleanText(cert.Issuer.CommonName, 64)
 				daysPtr = &days
 				st := probe.StatusHealthy
-				msg := fmt.Sprintf("Valid · expires in %d days (%s)", days, cert.Issuer.CommonName)
+				msg := fmt.Sprintf("Valid · expires in %d days (%s)", days, issuer)
 				if days < 14 {
 					st = probe.StatusWarn
-					msg = fmt.Sprintf("Expiring soon · %d days left (%s)", days, cert.Issuer.CommonName)
+					msg = fmt.Sprintf("Expiring soon · %d days left (%s)", days, issuer)
 				}
 				step = &probe.StepResult{Name: "TLS Certificate", Status: st, Code: "VALID", Message: msg, RTTMs: tlsRTT}
 			}
