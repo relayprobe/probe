@@ -149,7 +149,7 @@ func TestParseSTUNMessageBoundaries(t *testing.T) {
 		t.Error("expected error on short STUN packet")
 	}
 
-	pkt, realTx := buildSTUNRequest(stunMsgBindingResponse, nil)
+	pkt, realTx := buildRequest(stunMsgBindingResponse, nil, nil)
 	if _, _, err := parseSTUNMessage(pkt, tx); err == nil {
 		t.Error("expected error on mismatched transaction ID")
 	}

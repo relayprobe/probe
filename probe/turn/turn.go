@@ -107,8 +107,9 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 
 	// Step 3: STUN Binding Request
 	bindStart := time.Now()
-	req, txID := buildSTUNRequest(stunMsgBindingRequest, nil)
-	resp, err := roundTrip(conn, parsed.Transport == "udp", req, deadline)
+	tx := &txn{conn: conn, udp: parsed.Transport == "udp", deadline: deadline}
+	req, txID := buildRequest(stunMsgBindingRequest, nil, nil)
+	msgType, attrs, err := tx.do(req, txID)
 	bindRTT := time.Since(bindStart).Milliseconds()
 	if err != nil {
 		res.Status = probe.StatusDown
@@ -117,15 +118,10 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
-	msgType, attrs, err := parseSTUNMessage(resp, txID)
-	if err != nil || msgType != stunMsgBindingResponse {
-		detail := "unexpected STUN response"
-		if err != nil {
-			detail = err.Error()
-		}
+	if msgType != stunMsgBindingResponse {
 		res.Status = probe.StatusDown
 		res.Summary = "Invalid STUN response from target"
-		res.Steps = append(res.Steps, probe.StepResult{Name: "STUN Binding", Status: probe.StatusDown, Message: detail, RTTMs: bindRTT})
+		res.Steps = append(res.Steps, probe.StepResult{Name: "STUN Binding", Status: probe.StatusDown, Message: "unexpected STUN response", RTTMs: bindRTT})
 		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
@@ -142,7 +138,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 
 	// Step 4: TURN Allocate probe (for turn:/turns: endpoints)
 	if parsed.Scheme == "turn" || parsed.Scheme == "turns" {
-		step, relay := probeTURNAllocate(conn, parsed.Transport == "udp", opts.Username, opts.Credential, deadline)
+		step, relay := probeTURNAllocate(tx, opts.Username, opts.Credential)
 		if relay != "" {
 			res.RelayIP = relay
 		}
@@ -201,19 +197,14 @@ func dialTransport(ctx context.Context, parsed ParsedURL, dialAddr string, timeo
 	return conn, nil, nil, err
 }
 
-func probeTURNAllocate(conn net.Conn, isUDP bool, username, credential string, deadline time.Time) (probe.StepResult, string) {
+func probeTURNAllocate(tx *txn, username, credential string) (probe.StepResult, string) {
 	allocStart := time.Now()
-	allocReq, allocTxID := buildSTUNRequest(stunMsgAllocateRequest, []stunAttr{
-		{typ: attrRequestedTransport, val: []byte{17, 0, 0, 0}},
-	})
-	allocResp, err := roundTrip(conn, isUDP, allocReq, deadline)
+	allocAttrs := []stunAttr{{typ: attrRequestedTransport, val: []byte{17, 0, 0, 0}}}
+	allocReq, allocTxID := buildRequest(stunMsgAllocateRequest, allocAttrs, nil)
+	aType, aAttrs, err := tx.do(allocReq, allocTxID)
 	allocRTT := time.Since(allocStart).Milliseconds()
 	if err != nil {
 		return probe.StepResult{Name: "TURN Allocate", Status: probe.StatusWarn, Message: err.Error(), RTTMs: allocRTT}, ""
-	}
-	aType, aAttrs, pErr := parseSTUNMessage(allocResp, allocTxID)
-	if pErr != nil {
-		return probe.StepResult{Name: "TURN Allocate", Status: probe.StatusWarn, Message: pErr.Error(), RTTMs: allocRTT}, ""
 	}
 	if aType == stunMsgAllocateSuccess {
 		relay, _ := parseXORAddress(aAttrs[attrXORRelayedAddress], allocTxID)
@@ -243,15 +234,12 @@ func probeTURNAllocate(conn net.Conn, isUDP bool, username, credential string, d
 					RTTMs:   allocRTT,
 				}, ""
 			}
-			authReq, authTxID := buildAuthenticatedTURNAllocate(username, credential, realm, nonce)
-			authResp, err := roundTrip(conn, isUDP, authReq, deadline)
+			c := &creds{username: username, password: credential, realm: realm, nonce: nonce}
+			authReq, authTxID := buildRequest(stunMsgAllocateRequest, allocAttrs, c)
+			rType, rAttrs, err := tx.do(authReq, authTxID)
 			totalRTT := time.Since(allocStart).Milliseconds()
 			if err != nil {
 				return probe.StepResult{Name: "TURN Allocate", Status: probe.StatusDown, Message: err.Error(), RTTMs: totalRTT}, ""
-			}
-			rType, rAttrs, rErr := parseSTUNMessage(authResp, authTxID)
-			if rErr != nil {
-				return probe.StepResult{Name: "TURN Allocate", Status: probe.StatusDown, Message: rErr.Error(), RTTMs: totalRTT}, ""
 			}
 			if rType == stunMsgAllocateSuccess {
 				relay, _ := parseXORAddress(rAttrs[attrXORRelayedAddress], authTxID)
