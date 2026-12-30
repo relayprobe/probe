@@ -183,11 +183,11 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		for i, p := range probes {
 			st := p.status()
 			res.Addresses = append(res.Addresses, probe.AddressResult{IP: p.addr.String(), Status: st, Message: p.addrMessage(i == primary)})
+			if st == probe.StatusDown {
+				failing = append(failing, p.addr.String()) // a primary downed in phase 2 counts too
+			}
 			if i == primary {
 				continue
-			}
-			if st == probe.StatusDown {
-				failing = append(failing, p.addr.String())
 			}
 			if st != probe.StatusHealthy {
 				others = probe.StatusWarn
@@ -196,7 +196,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		switch {
 		case primary < 0:
 			res.Summary = fmt.Sprintf("all %d addresses failing — %s", len(probes), res.Summary)
-		case len(failing) > 0:
+		case len(failing) > 1 || (len(failing) == 1 && res.Status != probe.StatusDown):
 			fail := fmt.Sprintf("%d of %d addresses failing: %s", len(failing), len(probes), strings.Join(failing, ", "))
 			if res.Status == probe.StatusDown {
 				res.Summary += "; " + fail
@@ -227,16 +227,17 @@ func joinAddrs(as []netip.Addr) string {
 
 // addrProbe is the run against one resolved address.
 type addrProbe struct {
-	addr    netip.Addr
-	conn    net.Conn
-	tx      *txn
-	steps   []probe.StepResult // connect/TLS and Binding
-	failure string             // summary when the check failed before Allocate
-	tlsDays *int
-	mapped  string
-	bindRTT int64
-	open    openAllocation    // turn: the unauthenticated Allocate
-	out     allocationOutcome // Allocate onward (turn), coverage (all)
+	addr     netip.Addr
+	conn     net.Conn
+	tx       *txn
+	steps    []probe.StepResult // connect/TLS and Binding
+	failure  string             // summary when the check failed before Allocate
+	tlsDays  *int
+	mapped   string
+	bindRTT  int64
+	open     openAllocation    // turn: the unauthenticated Allocate
+	released bool              // open.alloc was released in phase 1
+	out      allocationOutcome // Allocate onward (turn), coverage (all)
 }
 
 func (p *addrProbe) allSteps() []probe.StepResult {
@@ -264,6 +265,11 @@ func probeAddrs(ctx context.Context, addrs []netip.Addr, parsed ParsedURL, opts 
 		go func() {
 			defer wg.Done()
 			p := probePhase1(ctx, a, parsed, opts, isTurn)
+			if p.open.alloc != nil && opts.Username == "" && opts.Credential == "" {
+				// Open relay and no credentials: no relay test will run on
+				// it, primary or not, so release it now.
+				p.releaseOpen()
+			}
 			probes[i] = p
 			close(done[i])
 			<-decided
@@ -272,7 +278,7 @@ func probeAddrs(ctx context.Context, addrs []netip.Addr, parsed ParsedURL, opts 
 				p.out = probePhase2(ctx, p, parsed, opts, i > 0)
 			case p.open.alloc != nil:
 				// Open relay on a non-primary address: never tested, released now.
-				p.out.steps = append(p.out.steps, release(p.tx, p.open.alloc))
+				p.releaseOpen()
 				p.out.cov = probe.CoverageReachability
 			case isTurn:
 				p.out.cov = probe.CoverageReachability
@@ -351,13 +357,23 @@ func probePhase1(ctx context.Context, addr netip.Addr, parsed ParsedURL, opts Op
 	return p
 }
 
+// releaseOpen releases the open-relay allocation from phase 1.
+func (p *addrProbe) releaseOpen() {
+	if p.open.alloc.relayed.IsValid() {
+		p.out.relayIP = p.open.alloc.relayed.String()
+	}
+	p.out.steps = append(p.out.steps, release(p.tx, p.open.alloc))
+	p.open.alloc = nil
+	p.released = true
+}
+
 // probePhase2 completes the primary: authenticated Allocate, redirect, relay
 // test, release. waited says the primary was chosen after other addresses
 // finished; if that left too little time, the follow-up is skipped with a
 // note (and any open-relay allocation released) instead of failing.
 func probePhase2(ctx context.Context, p *addrProbe, parsed ParsedURL, opts Options, waited bool) allocationOutcome {
-	if p.tx == nil || p.open.step.Name == "" {
-		return p.out // STUN: nothing more to do
+	if p.tx == nil || p.open.step.Name == "" || p.released {
+		return p.out // STUN, or an open relay already released: nothing more to do
 	}
 	hasCreds := opts.Username != "" || opts.Credential != ""
 	followUp := p.open.alt != nil || (hasCreds && (p.open.challenged || p.open.alloc != nil))

@@ -2,10 +2,12 @@ package turn
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -38,6 +40,9 @@ func fakeServersOnPort(t *testing.T, ips ...string) ([]*fakeServer, int) {
 		ok := true
 		for _, ip := range ips[1:] {
 			pc, err := net.ListenPacket("udp", net.JoinHostPort(ip, strconv.Itoa(port)))
+			if errors.Is(err, syscall.EADDRNOTAVAIL) {
+				t.Skipf("%s is not a local address on this host", ip)
+			}
 			if err != nil {
 				ok = false
 				break
@@ -343,5 +348,53 @@ func TestDownSummaryWhenServerAnswered(t *testing.T) {
 	res = Check(context.Background(), relayOpts(silent))
 	if res.Status != probe.StatusDown || !strings.Contains(res.Summary, "unreachable") {
 		t.Errorf("no Allocate response: got %s (%s), want down/unreachable", res.Status, res.Summary)
+	}
+}
+
+func TestOpenRelayReleasedImmediatelyWithoutCredentials(t *testing.T) {
+	// The first address never answers Allocate, so the primary is only known
+	// at the deadline; the second's open-relay allocation must not wait for it.
+	servers, port := fakeServersOnPort(t, "127.0.0.1", "127.0.0.2")
+	servers[0].handle(stunMsgBindingRequest, bindingEcho)
+	servers[1].handle(stunMsgBindingRequest, bindingEcho)
+	servers[1].handle(stunMsgAllocateRequest, allocSuccessFor)
+	servers[1].handle(stunMsgRefreshRequest, refreshOK)
+	start := time.Now()
+	res := Check(context.Background(), multiOpts(port, addrs("127.0.0.1", "127.0.0.2")))
+	refresh := servers[1].requests(stunMsgRefreshRequest)
+	if len(refresh) != 1 {
+		t.Fatalf("Refresh requests = %d, want 1", len(refresh))
+	}
+	if held := refresh[0].At.Sub(start); held > time.Second {
+		t.Errorf("open-relay allocation held %v before release", held)
+	}
+	if res.Status != probe.StatusWarn || res.ResolvedIP != "127.0.0.2" || res.Coverage != probe.CoverageAllocation {
+		t.Errorf("got %s via %s, %s (%s)", res.Status, res.ResolvedIP, res.Coverage, res.Summary)
+	}
+}
+
+func TestPrimaryDownCountsAsFailing(t *testing.T) {
+	servers, port := fakeServersOnPort(t, "127.0.0.1", "127.0.0.2")
+	servers[0].handle(stunMsgBindingRequest, bindingEcho)
+	servers[0].handle(stunMsgAllocateRequest, authFlow(func(r fakeRequest, _ int) []fakeReply {
+		return allocErrorFor(r, 441, "Wrong Credentials")
+	}))
+	challengeOnly(servers[1])
+	opts := multiOpts(port, addrs("127.0.0.1", "127.0.0.2", "127.0.0.3"))
+	opts.Username, opts.Credential = testUser, testPassword
+	res := Check(context.Background(), opts)
+	if res.Status != probe.StatusDown {
+		t.Fatalf("status = %s (%s)", res.Status, res.Summary)
+	}
+	if !strings.Contains(res.Summary, "answered but failed: credentials rejected") ||
+		!strings.Contains(res.Summary, "2 of 3 addresses failing: 127.0.0.1, 127.0.0.3") {
+		t.Errorf("summary %q", res.Summary)
+	}
+
+	// Primary down alone: the verdict speaks for itself, no address count.
+	opts.Resolver = addrs("127.0.0.1", "127.0.0.2")
+	res = Check(context.Background(), opts)
+	if res.Status != probe.StatusDown || strings.Contains(res.Summary, "addresses failing") {
+		t.Errorf("got %s (%s)", res.Status, res.Summary)
 	}
 }
