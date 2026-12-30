@@ -22,3 +22,27 @@ jobs:
       - run: go test -race ./...
       - run: CGO_ENABLED=0 go build -trimpath -o bin/relayprobe ./cmd/relayprobe
       - run: docker build -t relayprobe:ci .
+
+  coturn:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+      # A services: container cannot take a config file or command, so run it by hand.
+      - name: Start coturn
+        run: |
+          docker run -d --name coturn --network host \
+            -v "$PWD/testdata/turnserver.conf:/etc/coturn/turnserver.conf:ro" \
+            coturn/coturn:4.7.0 -c /etc/coturn/turnserver.conf
+          for i in $(seq 1 30); do
+            (echo > /dev/tcp/127.0.0.1/3478) 2>/dev/null && exit 0
+            sleep 1
+          done
+          docker logs coturn
+          exit 1
+      - run: go test -tags=coturn -count=1 ./probe/turn/ -run Coturn
+      - name: coturn logs
+        if: failure()
+        run: docker logs coturn

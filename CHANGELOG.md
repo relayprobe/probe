@@ -5,6 +5,40 @@ All notable changes to `relayprobe` (formerly `tempophone-probe`) will be docume
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v0.4.0
+
+Verdicts now say what they verified, and a credentialed TURN check proves media
+actually flows through the relay.
+
+### Verdict changes customers will see
+- TURN Allocate errors that were warn become **down** (403, 442, 508, 401/441 after credentials, timeouts, malformed replies). 486 (quota reached) stays warn.
+- SIP 404/405 and other 4xx (and 3xx, 6xx, 501): warn → **healthy** (`reachability`: the server is alive and speaks SIP). 5xx other than 501 and no final response stay down.
+- Credentialed TURN where media does not flow: healthy → **down** (when the probe's network is trusted; otherwise healthy with `coverage: allocation` and an "inconclusive" note).
+- Open relays (an unauthenticated Allocate succeeds): healthy → **warn**; the allocation is released at once.
+
+### Added
+- `coverage` on every result: `reachability`, `allocation`, `relay` or `full`.
+- Relay round-trip with credentials: the probe is its own peer, sends a token through the relay and back (`Relay Permission`, `Relay Round-trip` steps) and reports `relay_rtt_ms`.
+- `Options.TrustPeerNetwork` / CLI `--trust-network`: declare that this host has unrestricted UDP, so a failed round-trip is reported as down rather than inconclusive.
+- `addresses` (items `ip`, `status`, `message`): up to 4 resolved addresses are probed (IPv4 first; IPv6 skipped with a note when there is no route). Some failing → warn, all failing → down.
+- Every successful Allocate is released (Refresh `LIFETIME=0`) in a `Release Allocation` step.
+- SIP: matched final responses only (1xx skipped; Via branch/Call-ID/CSeq checked), Timer A retransmission, SRV lookup, bounded reads, `rport` Via.
+- TLS inspection reports expiry and the failure reason (expired, unknown authority, hostname mismatch).
+- New status value **`unknown`**: used only when nothing could be tested from this probe (e.g. every address unroutable). Not a failure; exit code stays 0.
+- Integration tests against a real coturn (`go test -tags=coturn`) and a `coturn` CI job.
+
+### Changed (JSON)
+- `coverage` (string); **omitted** when `status` is `unknown`.
+- `relay_rtt_ms` (omitted unless a relay round-trip was measured).
+- `duration_ms` is the wall time of the whole check (what `total_rtt_ms` used to be).
+- `total_rtt_ms` now means the protocol round-trip (STUN Binding / SIP OPTIONS → final response).
+- `addresses` (omitted when only one address was probed).
+- `relayprobe sip <host>` without a port now does an SRV lookup first.
+- Server-supplied addresses (ALTERNATE-SERVER, the relayed address) may be private only if the target itself is private; link-local and metadata addresses are always refused.
+- Server-supplied text is sanitised before it reaches messages.
+- CLI default `--timeout` is 10 s (was 5 s); a check finishes within the timeout plus 250 ms, including release.
+- Credentials never appear in step messages, summaries or errors.
+
 ## [Unreleased]
 
 ### Changed
