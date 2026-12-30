@@ -258,12 +258,6 @@ func TestIPv6NoRouteSkipped(t *testing.T) {
 	})
 }
 
-func TestHasRoute(t *testing.T) {
-	if !hasRoute(netip.MustParseAddr("127.0.0.1")) {
-		t.Error("no route to loopback")
-	}
-}
-
 func TestSilentTargetsWithinBudget(t *testing.T) {
 	ips := []string{"127.0.0.1", "127.0.0.2", "127.0.0.3", "127.0.0.4"}
 	const budget = 2*time.Second + 250*time.Millisecond

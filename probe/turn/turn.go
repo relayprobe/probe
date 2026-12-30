@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/relayprobe/probe/probe"
+	"github.com/relayprobe/probe/probe/internal/multiaddr"
 	"github.com/relayprobe/probe/probe/internal/tlsinfo"
 	"github.com/relayprobe/probe/probe/netguard"
 )
@@ -87,27 +88,12 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
-	if len(resolved) > maxProbedAddrs {
-		resolved = resolved[:maxProbedAddrs]
-	}
-	var probed, skipped []netip.Addr
-	for _, a := range resolved {
-		if a.Is6() && !routeAvailable(a) {
-			skipped = append(skipped, a)
-			continue
-		}
-		probed = append(probed, a)
-	}
+	resolved, probed, skipped := multiaddr.Split(resolved, routeAvailable)
 	dnsStep := probe.StepResult{Name: "DNS Resolution", Status: probe.StatusHealthy, Code: "OK",
-		Message: "Resolved to " + joinAddrs(resolved), RTTMs: dnsRTT}
-	var skipNote string
-	if len(skipped) > 0 {
-		skipNote = "IPv6 not tested: no IPv6 route from this probe (" + joinAddrs(skipped) + ")"
+		Message: "Resolved to " + multiaddr.Join(resolved), RTTMs: dnsRTT}
+	skipNote := multiaddr.SkipNote(skipped)
+	if skipNote != "" {
 		dnsStep.Message += "; " + skipNote
-	}
-	var skippedResults []probe.AddressResult
-	for _, a := range skipped {
-		skippedResults = append(skippedResults, probe.AddressResult{IP: a.String(), Status: probe.StatusUnknown, Message: skippedIPv6Message})
 	}
 	if len(probed) == 0 {
 		// AAAA-only target seen from an IPv4-only probe: nothing was tested,
@@ -117,7 +103,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		res.Coverage = "" // nothing was tested: claim no coverage
 		res.Summary = fmt.Sprintf("%s: %s", res.Target, skipNote)
 		res.Steps = []probe.StepResult{dnsStep}
-		res.Addresses = skippedResults
+		res.Addresses = multiaddr.SkippedResults(skipped)
 		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
@@ -144,56 +130,13 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 	res.Coverage = tp.out.cov
 	res.RelayIP = tp.out.relayIP
 	res.RelayRTTMs = tp.out.relayRTT
-	res.Status, res.Summary = tp.verdict(res.Target, res.Transport, time.Since(start))
-
-	if len(probes) > 1 {
-		var failing []string
-		others := probe.StatusHealthy
-		for i, p := range probes {
-			st := p.status()
-			res.Addresses = append(res.Addresses, probe.AddressResult{IP: p.addr.String(), Status: st, Message: p.addrMessage(i == primary)})
-			if st == probe.StatusDown {
-				failing = append(failing, p.addr.String()) // a primary downed in phase 2 counts too
-			}
-			if i == primary {
-				continue
-			}
-			if st != probe.StatusHealthy {
-				others = probe.StatusWarn
-			}
-		}
-		switch {
-		case primary < 0:
-			res.Summary = fmt.Sprintf("all %d addresses failing — %s", len(probes), res.Summary)
-		case len(failing) > 1 || (len(failing) == 1 && res.Status != probe.StatusDown):
-			fail := fmt.Sprintf("%d of %d addresses failing: %s", len(failing), len(probes), strings.Join(failing, ", "))
-			if res.Status == probe.StatusDown {
-				res.Summary += "; " + fail
-			} else {
-				// Keep why the primary itself warns and where it redirected.
-				res.Summary = fmt.Sprintf("%s: %s", res.Target, fail)
-				if why := tp.warnReason(); why != "" {
-					res.Summary += "; " + why
-				}
-				if tp.out.note != "" {
-					res.Summary += " (" + tp.out.note + ")"
-				}
-			}
-		case others != probe.StatusHealthy && res.Status == probe.StatusHealthy:
-			res.Summary = fmt.Sprintf("%s reachable with warnings on other addresses — review addresses below", res.Target)
-		}
-		if primary >= 0 {
-			res.Status = probe.WorstStatus(res.Status, others)
-		}
+	st, summary := tp.verdict(res.Target, res.Transport, time.Since(start))
+	outs := make([]multiaddr.Outcome, len(probes))
+	for i, p := range probes {
+		outs[i] = multiaddr.Outcome{IP: p.addr.String(), Status: p.status(), Message: p.addrMessage(i == primary)}
 	}
-	if skipNote != "" {
-		if len(probes) == 1 {
-			res.Addresses = []probe.AddressResult{{IP: tp.addr.String(), Status: res.Status, Message: tp.addrMessage(primary == 0)}}
-		}
-		// Listed, but unknown entries never change a tested verdict.
-		res.Addresses = append(res.Addresses, skippedResults...)
-		res.Summary += " (" + skipNote + ")"
-	}
+	res.Status, res.Summary, res.Addresses = multiaddr.Aggregate(res.Target, outs, primary,
+		multiaddr.Primary{Status: st, Summary: summary, WarnReason: tp.warnReason(), Note: tp.out.note}, skipped)
 	res.DurationMs = time.Since(start).Milliseconds()
 	return res
 }

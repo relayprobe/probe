@@ -17,8 +17,11 @@ import (
 )
 
 const (
-	timerT1 = 500 * time.Millisecond // RFC 3261 Timer A initial interval; doubles
-	timerT2 = 4 * time.Second        // retransmit interval cap (RFC 3261 §17.1.2.2)
+	// Non-INVITE retransmission, RFC 3261 §17.1.2.2 (Timer E; the spec calls
+	// it "Timer A"): T1 doubling up to T2; once a provisional arrives, every
+	// further interval is T2.
+	timerT1 = 500 * time.Millisecond
+	timerT2 = 4 * time.Second
 
 	maxHeaderBlock = 16 * 1024 // stream: status line + headers of one response
 	maxBody        = 64 * 1024 // stream: body of a skipped response
@@ -198,9 +201,11 @@ func isTimeout(err error) bool {
 
 // transact sends req on conn and returns the first matching final response
 // before deadline. 1xx and unmatched messages are skipped. On UDP the request
-// is retransmitted per Timer A (500 ms doubling, capped at T2), never past
-// the deadline; unparsable datagrams are dropped. On streams each response
-// head is bounded to maxHeaderBlock and anything unparsable is errMalformed.
+// is retransmitted per Timer E (500 ms doubling, capped at T2; T2 after a
+// provisional), never past the deadline; unparsable datagrams are dropped. On
+// streams each response head is bounded to maxHeaderBlock, a skipped
+// message's body to maxBody, and anything unparsable is errMalformed; the
+// accepted response's body is never read.
 func transact(conn net.Conn, udp bool, deadline time.Time, req request) (response, error) {
 	_ = conn.SetWriteDeadline(deadline)
 	if _, err := conn.Write(req.raw); err != nil {
@@ -225,7 +230,16 @@ func transact(conn net.Conn, udp bool, deadline time.Time, req request) (respons
 	br := bufio.NewReaderSize(conn, maxHeaderBlock)
 	_ = conn.SetReadDeadline(deadline)
 	for {
-		r, isReq, err := readStreamMessage(br)
+		r, isReq, err := readStreamHead(br)
+		if err == nil && (isReq || !accept(r)) {
+			if isReq {
+				nf.discarded++
+			}
+			err = discardBody(br, r.bodyLen)
+			if err == nil {
+				continue
+			}
+		}
 		if err != nil {
 			if isTimeout(err) {
 				return response{}, nf
@@ -235,13 +249,7 @@ func transact(conn net.Conn, udp bool, deadline time.Time, req request) (respons
 			}
 			return response{}, err
 		}
-		if isReq {
-			nf.discarded++
-			continue
-		}
-		if accept(r) {
-			return r, nil
-		}
+		return r, nil
 	}
 }
 
@@ -265,6 +273,9 @@ func transactUDP(conn net.Conn, deadline time.Time, req request, nf *noFinalErro
 			if accept(r) {
 				return r, nil
 			}
+			if nf.provisional != nil {
+				interval = timerT2 // Proceeding: the running timer stays, later ones are T2
+			}
 			continue
 		}
 		if !isTimeout(err) {
@@ -284,17 +295,26 @@ func transactUDP(conn net.Conn, deadline time.Time, req request, nf *noFinalErro
 	}
 }
 
+// parseDatagram parses the head of one datagram; like streams, lines may end
+// in CRLF or bare LF.
 func parseDatagram(b []byte) (response, bool, error) {
-	head, _, found := strings.Cut(string(b), "\r\n\r\n")
-	if !found {
-		head = strings.TrimRight(string(b), "\r\n")
+	var lines []string
+	for _, l := range strings.Split(string(b), "\n") {
+		l = strings.TrimSuffix(l, "\r")
+		if l == "" {
+			if len(lines) == 0 {
+				continue // leading keep-alive
+			}
+			break // end of head
+		}
+		lines = append(lines, l)
 	}
-	return parseHead(strings.Split(head, "\r\n"))
+	return parseHead(lines)
 }
 
-// readStreamMessage reads one message head (bounded to maxHeaderBlock, CRLF
-// keep-alives before it included) and discards its body (bounded to maxBody).
-func readStreamMessage(br *bufio.Reader) (response, bool, error) {
+// readStreamHead reads one message head, bounded to maxHeaderBlock (CRLF
+// keep-alives before it included). The body is left unread.
+func readStreamHead(br *bufio.Reader) (response, bool, error) {
 	var lines []string
 	total := 0
 	for {
@@ -315,15 +335,15 @@ func readStreamMessage(br *bufio.Reader) (response, bool, error) {
 		}
 		lines = append(lines, l)
 	}
-	r, isReq, err := parseHead(lines)
-	if err != nil {
-		return r, isReq, err
+	return parseHead(lines)
+}
+
+// discardBody skips the body of a message the caller is not accepting,
+// bounded to maxBody.
+func discardBody(br *bufio.Reader, n int) error {
+	if n > maxBody {
+		return errMalformed
 	}
-	if r.bodyLen > maxBody {
-		return r, isReq, errMalformed
-	}
-	if _, err := br.Discard(r.bodyLen); err != nil {
-		return r, isReq, err
-	}
-	return r, isReq, nil
+	_, err := br.Discard(n)
+	return err
 }

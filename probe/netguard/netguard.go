@@ -204,6 +204,17 @@ func CheckAddr(a netip.Addr, allowPrivate bool) error {
 	return nil
 }
 
+// CheckHostName refuses names that always mean a private target (localhost,
+// *.localhost, *.internal) unless allowPrivate. ResolvePublicIPs applies it;
+// callers that query DNS for host before resolving it (e.g. SRV) call it first.
+func CheckHostName(host string, allowPrivate bool) error {
+	lower := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if !allowPrivate && (lower == "localhost" || strings.HasSuffix(lower, ".localhost") || strings.HasSuffix(lower, ".internal")) {
+		return fmt.Errorf("%w: %s", ErrBlockedIP, host)
+	}
+	return nil
+}
+
 // ResolvePublicIP resolves host and returns the first globally routable IP
 // (IPv4 preferred); see ResolvePublicIPs.
 func ResolvePublicIP(ctx context.Context, host string, r Resolver, allowPrivate bool) (netip.Addr, error) {
@@ -225,9 +236,8 @@ func ResolvePublicIPs(ctx context.Context, host string, r Resolver, allowPrivate
 	if host == "" {
 		return nil, ErrEmptyHost
 	}
-	lower := strings.ToLower(host)
-	if !allowPrivate && (lower == "localhost" || strings.HasSuffix(lower, ".localhost") || strings.HasSuffix(lower, ".internal")) {
-		return nil, fmt.Errorf("%w: %s", ErrBlockedIP, host)
+	if err := CheckHostName(host, allowPrivate); err != nil {
+		return nil, err
 	}
 
 	// Literal IP fast-path

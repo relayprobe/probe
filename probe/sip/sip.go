@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/relayprobe/probe/probe"
+	"github.com/relayprobe/probe/probe/internal/multiaddr"
 	"github.com/relayprobe/probe/probe/internal/tlsinfo"
 	"github.com/relayprobe/probe/probe/netguard"
 )
@@ -23,11 +24,6 @@ var tlsRootCAs *x509.CertPool
 
 // maxTLSTextRunes caps TLS messages that quote server-supplied text.
 const maxTLSTextRunes = 256
-
-// maxProbedAddrs caps how many resolved addresses one check probes.
-const maxProbedAddrs = 4
-
-const skippedIPv6Message = "IPv6 not tested (no IPv6 route from this probe)"
 
 // Options configures a lightweight RFC 3261 SIP OPTIONS probe.
 type Options struct {
@@ -43,24 +39,9 @@ type Options struct {
 	Resolver netguard.Resolver
 }
 
-// routeAvailable reports whether this host can send to an address. Tests
-// stub it. (Same check as the turn package's.)
-var routeAvailable = hasRoute
-
-// hasRoute connects a UDP socket to a (nothing is sent): false when the
-// connect fails for any reason (no route, no IPv6 stack or address).
-func hasRoute(a netip.Addr) bool {
-	network := "udp4"
-	if a.Is6() {
-		network = "udp6"
-	}
-	c, err := net.DialUDP(network, nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(a, 9)))
-	if err != nil {
-		return false
-	}
-	_ = c.Close()
-	return true
-}
+// routeAvailable reports whether this host can send to an IPv6 address.
+// Tests stub it.
+var routeAvailable = multiaddr.HasRoute
 
 // plan is what every probed address shares.
 type plan struct {
@@ -73,7 +54,7 @@ type plan struct {
 }
 
 // Check sends one SIP OPTIONS (spec "SIP behaviour") to every resolved
-// address (IPv4 first, at most maxProbedAddrs; IPv6 skipped without a
+// address (IPv4 first, at most multiaddr.MaxProbed; IPv6 skipped without a
 // route), concurrently, and grades the matching final response.
 func Check(ctx context.Context, opts Options) probe.CheckResult {
 	start := time.Now()
@@ -142,6 +123,10 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 	// SRV (RFC 3263) only for a hostname without an explicit port.
 	var srv *srvTarget
 	if !explicitPort && !isIP {
+		// Refuse private-only names before asking DNS anything about them.
+		if err := netguard.CheckHostName(host, opts.AllowPrivate); err != nil {
+			return fail(err.Error(), probe.StepResult{Name: "DNS & Safety", Status: probe.StatusDown, Message: err.Error()})
+		}
 		t, found, step, err := lookupSRV(ctx, opts.Resolver, host, transport)
 		if step.Name != "" {
 			res.Steps = append(res.Steps, step)
@@ -173,29 +158,14 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 	if err != nil {
 		return fail(err.Error(), probe.StepResult{Name: "DNS & Safety", Status: probe.StatusDown, Message: err.Error(), RTTMs: dnsRTT})
 	}
-	if len(resolved) > maxProbedAddrs {
-		resolved = resolved[:maxProbedAddrs]
-	}
-	var probed, skipped []netip.Addr
-	for _, a := range resolved {
-		if a.Is6() && !routeAvailable(a) {
-			skipped = append(skipped, a)
-			continue
-		}
-		probed = append(probed, a)
-	}
-	dnsStep := probe.StepResult{Name: "DNS Resolution", Status: probe.StatusHealthy, Code: "OK", Message: "Resolved to " + joinAddrs(resolved), RTTMs: dnsRTT}
+	resolved, probed, skipped := multiaddr.Split(resolved, routeAvailable)
+	dnsStep := probe.StepResult{Name: "DNS Resolution", Status: probe.StatusHealthy, Code: "OK", Message: "Resolved to " + multiaddr.Join(resolved), RTTMs: dnsRTT}
 	if srv != nil {
-		dnsStep.Message = fmt.Sprintf("Resolved %s to %s", probe.CleanText(srv.host, maxNameRunes), joinAddrs(resolved))
+		dnsStep.Message = fmt.Sprintf("Resolved %s to %s", probe.CleanText(srv.host, maxNameRunes), multiaddr.Join(resolved))
 	}
-	var skipNote string
-	var skippedResults []probe.AddressResult
-	if len(skipped) > 0 {
-		skipNote = "IPv6 not tested: no IPv6 route from this probe (" + joinAddrs(skipped) + ")"
+	skipNote := multiaddr.SkipNote(skipped)
+	if skipNote != "" {
 		dnsStep.Message += "; " + skipNote
-		for _, a := range skipped {
-			skippedResults = append(skippedResults, probe.AddressResult{IP: a.String(), Status: probe.StatusUnknown, Message: skippedIPv6Message})
-		}
 	}
 	res.Steps = append(res.Steps, dnsStep)
 	if len(probed) == 0 {
@@ -203,7 +173,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		res.Status = probe.StatusUnknown
 		res.Coverage = "" // nothing was tested: claim no coverage
 		res.Summary = fmt.Sprintf("%s: %s", res.Target, skipNote)
-		res.Addresses = skippedResults
+		res.Addresses = multiaddr.SkippedResults(skipped)
 		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
@@ -233,40 +203,12 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 	res.TLSDays = tp.tlsDays
 	res.TotalRTTMs = tp.rtt
 	res.Coverage = tp.cov
-	res.Status = tp.status
-	res.Summary = tp.summary
-
-	if len(probes) > 1 {
-		var failing []string
-		others := probe.StatusHealthy
-		for i, pr := range probes {
-			res.Addresses = append(res.Addresses, probe.AddressResult{IP: pr.addr.String(), Status: pr.status, Message: pr.message()})
-			if pr.status == probe.StatusDown {
-				failing = append(failing, pr.addr.String())
-			}
-			if i != primary && pr.status != probe.StatusHealthy {
-				others = probe.StatusWarn
-			}
-		}
-		switch {
-		case primary < 0:
-			res.Summary = fmt.Sprintf("all %d addresses failing — %s", len(probes), res.Summary)
-		case len(failing) > 0:
-			res.Summary = fmt.Sprintf("%s: %d of %d addresses failing: %s", res.Target, len(failing), len(probes), strings.Join(failing, ", "))
-		case others != probe.StatusHealthy && res.Status == probe.StatusHealthy:
-			res.Summary = fmt.Sprintf("%s reachable with warnings on other addresses — review addresses below", res.Target)
-		}
-		if primary >= 0 {
-			res.Status = probe.WorstStatus(res.Status, others)
-		}
+	outs := make([]multiaddr.Outcome, len(probes))
+	for i, pr := range probes {
+		outs[i] = multiaddr.Outcome{IP: pr.addr.String(), Status: pr.status, Message: pr.message()}
 	}
-	if skipNote != "" {
-		if len(probes) == 1 {
-			res.Addresses = []probe.AddressResult{{IP: tp.addr.String(), Status: res.Status, Message: tp.message()}}
-		}
-		res.Addresses = append(res.Addresses, skippedResults...) // listed; never change a tested verdict
-		res.Summary += " (" + skipNote + ")"
-	}
+	res.Status, res.Summary, res.Addresses = multiaddr.Aggregate(res.Target, outs, primary,
+		multiaddr.Primary{Status: tp.status, Summary: tp.summary, WarnReason: tp.warnReason()}, skipped)
 	res.DurationMs = time.Since(start).Milliseconds()
 	return res
 }
@@ -284,14 +226,6 @@ func uriHost(h string) string {
 		return "[" + h + "]"
 	}
 	return h
-}
-
-func joinAddrs(as []netip.Addr) string {
-	s := make([]string, len(as))
-	for i, a := range as {
-		s[i] = a.String()
-	}
-	return strings.Join(s, ", ")
 }
 
 // addrProbe is the outcome for one resolved address.
@@ -315,6 +249,16 @@ func (a *addrProbe) message() string {
 		}
 	}
 	return fmt.Sprintf("responded (OPTIONS %d ms)", a.rtt)
+}
+
+// warnReason is the message of the first warn step, or "".
+func (a *addrProbe) warnReason() string {
+	for _, s := range a.steps {
+		if s.Status == probe.StatusWarn {
+			return s.Message
+		}
+	}
+	return ""
 }
 
 // probeAddr connects to addr, sends OPTIONS and grades the final response.

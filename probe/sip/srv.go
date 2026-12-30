@@ -107,11 +107,21 @@ func lookupSRV(ctx context.Context, r netguard.Resolver, domain, transport strin
 		step.Code = "UNAVAILABLE"
 		step.Message = fmt.Sprintf("%s: SIP over %s not offered (SRV target \".\")", qname, strings.ToUpper(transport))
 		return srvTarget{}, false, step, err
-	default:
+	case lerr == nil || isNotFound(lerr):
 		step.Code = "NONE"
 		step.Message = fmt.Sprintf("no SRV record for %s; using default port", qname)
 		return srvTarget{}, false, step, nil
+	default:
+		step.Code = "ERROR"
+		step.Message = fmt.Sprintf("SRV lookup failed (%s); using default port", probe.CleanText(lerr.Error(), 2*maxNameRunes))
+		return srvTarget{}, false, step, nil
 	}
+}
+
+// isNotFound reports a DNS answer saying the name has no SRV record.
+func isNotFound(err error) bool {
+	var de *net.DNSError
+	return errors.As(err, &de) && de.IsNotFound
 }
 
 // resolveSRVTarget resolves a server-supplied SRV target host through

@@ -11,47 +11,18 @@ import (
 	"time"
 
 	"github.com/relayprobe/probe/probe"
+	"github.com/relayprobe/probe/probe/internal/multiaddr"
 )
 
-const (
-	// maxProbedAddrs caps how many resolved addresses one check probes.
-	maxProbedAddrs = 4
-	// phase2MinBudget is the least time the primary needs for its
-	// authenticated Allocate (or redirect) and relay test once it is known.
-	phase2MinBudget = relayReleaseReserve + stunInitialRTO
-)
+// phase2MinBudget is the least time the primary needs for its authenticated
+// Allocate (or redirect) and relay test once it is known.
+const phase2MinBudget = relayReleaseReserve + stunInitialRTO
 
-const (
-	skippedIPv6Message = "IPv6 not tested (no IPv6 route from this probe)"
-	skippedNoTime      = "relay test skipped: no time left after waiting on other addresses"
-)
+const skippedNoTime = "relay test skipped: no time left after waiting on other addresses"
 
 // routeAvailable reports whether this host can send to an IPv6 address.
 // Tests stub it.
-var routeAvailable = hasRoute
-
-// hasRoute connects a UDP socket to a (nothing is sent): false when the
-// connect fails for any reason (no route, no IPv6 stack or address).
-func hasRoute(a netip.Addr) bool {
-	network := "udp4"
-	if a.Is6() {
-		network = "udp6"
-	}
-	c, err := net.DialUDP(network, nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(a, 9)))
-	if err != nil {
-		return false // any error (errno values differ per OS): treat as no route
-	}
-	_ = c.Close()
-	return true
-}
-
-func joinAddrs(as []netip.Addr) string {
-	s := make([]string, len(as))
-	for i, a := range as {
-		s[i] = a.String()
-	}
-	return strings.Join(s, ", ")
-}
+var routeAvailable = multiaddr.HasRoute
 
 // addrProbe is the run against one resolved address.
 type addrProbe struct {

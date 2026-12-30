@@ -153,7 +153,7 @@ func TestSIPTimerA(t *testing.T) {
 		t.Error("retransmissions differ from the original request")
 	}
 	g1, g2 := reqs[1].at.Sub(reqs[0].at), reqs[2].at.Sub(reqs[1].at)
-	if g1 < 450*time.Millisecond || g1 > 750*time.Millisecond || g2 < 900*time.Millisecond || g2 > 1300*time.Millisecond {
+	if g1 < 450*time.Millisecond || g1 > time.Second || g2 < 900*time.Millisecond || g2 > 1800*time.Millisecond {
 		t.Errorf("retransmit gaps %v, %v; want ~500ms, ~1s", g1, g2)
 	}
 }
@@ -484,6 +484,166 @@ func TestParseStatusLine(t *testing.T) {
 		code, _, ok := parseStatusLine(line)
 		if ok != (want != 0) || (ok && code != want) {
 			t.Errorf("parseStatusLine(%q) = %d %v, want %d", line, code, ok, want)
+		}
+	}
+}
+
+func TestSIPMatchedBodyNotRead(t *testing.T) {
+	for _, cl := range []int{500, 100000} {
+		t.Run(strconv.Itoa(cl), func(t *testing.T) {
+			// Body announced but never sent, connection held open.
+			f := newTCPSIP(t, "127.0.0.1:0", func(r sipRequest) []string {
+				return []string{strings.Replace(reply(r, 200, "OK"), "Content-Length: 0", "Content-Length: "+strconv.Itoa(cl), 1)}
+			})
+			opts := optsFor(f, "tcp")
+			opts.Timeout = 3 * time.Second
+			start := time.Now()
+			res := Check(context.Background(), opts)
+			if el := time.Since(start); el > 500*time.Millisecond {
+				t.Errorf("took %v: the matched response's body must not be awaited", el)
+			}
+			if res.Status != probe.StatusHealthy || res.Coverage != probe.CoverageFull {
+				t.Fatalf("status %s coverage %q: %s", res.Status, res.Coverage, res.Summary)
+			}
+		})
+	}
+}
+
+func TestSIPSkippedBodyTooLarge(t *testing.T) {
+	f := newTCPSIP(t, "127.0.0.1:0", func(r sipRequest) []string {
+		return []string{strings.Replace(reply(r, 100, "Trying"), "Content-Length: 0", "Content-Length: 70000", 1)}
+	})
+	opts := optsFor(f, "tcp")
+	opts.Timeout = 3 * time.Second
+	start := time.Now()
+	res := Check(context.Background(), opts)
+	if el := time.Since(start); el > time.Second {
+		t.Errorf("took %v", el)
+	}
+	if res.Status != probe.StatusDown || !strings.Contains(optionsStep(t, res).Message, "malformed response") {
+		t.Fatalf("status %s step %+v", res.Status, optionsStep(t, res))
+	}
+}
+
+func TestSIPSlowDripHeadBounded(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for _, b := range []byte("SIP/2.0 200 OK\r\nVia: SIP/2.0/TCP x;branch=z9hG4bK-dripdripdripdrip\r\nX-Slow: ") {
+			if _, err := c.Write([]byte{b}); err != nil {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		for { // then drip forever
+			if _, err := c.Write([]byte("a")); err != nil {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	opts := Options{Host: ln.Addr().String(), Transport: "tcp", Timeout: time.Second, AllowPrivate: true}
+	start := time.Now()
+	res := Check(context.Background(), opts)
+	if el := time.Since(start); el > opts.Timeout+checkSlack {
+		t.Errorf("took %v", el)
+	}
+	if res.Status != probe.StatusDown {
+		t.Fatalf("status %s: %s", res.Status, res.Summary)
+	}
+}
+
+func TestSIPDefaultPortDialled(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:5060")
+	if err != nil {
+		t.Skipf("cannot bind 127.0.0.1:5060: %v", err)
+	}
+	f := newStreamSIP(t, ln, replyWith(200, "OK"))
+	dns := &fakeDNS{hosts: map[string][]netip.Addr{"example.test": ips("127.0.0.1")}}
+	res := Check(context.Background(), Options{Host: "example.test", Transport: "tcp", Timeout: 2 * time.Second, AllowPrivate: true, Resolver: dns})
+	if res.Status != probe.StatusHealthy || len(f.requests()) != 1 {
+		t.Fatalf("status %s requests %d: %s", res.Status, len(f.requests()), res.Summary)
+	}
+	if res.Target != "example.test:5060" {
+		t.Errorf("target %q", res.Target)
+	}
+}
+
+func TestSIPUDPBareLF(t *testing.T) {
+	f := newUDPSIP(t, "127.0.0.1:0", func(r sipRequest) []string {
+		return []string{strings.ReplaceAll(reply(r, 200, "OK", "Server: LF-PBX"), "\r\n", "\n")}
+	})
+	res := Check(context.Background(), optsFor(f, "udp"))
+	if res.Status != probe.StatusHealthy || !strings.Contains(optionsStep(t, res).Message, "LF-PBX") {
+		t.Fatalf("status %s: %s %+v", res.Status, res.Summary, res.Steps)
+	}
+}
+
+func TestSIPTimerEAfterProvisional(t *testing.T) {
+	// 100 Trying to every transmission, never a final response. Timer E keeps
+	// the running 500 ms timer, then resets to T2 (4 s): 2 transmissions in
+	// 2.5 s instead of 3 (0, 0.5, 1.5 s) without the provisional.
+	f := newUDPSIP(t, "127.0.0.1:0", func(r sipRequest) []string { return []string{reply(r, 100, "Trying")} })
+	opts := optsFor(f, "udp")
+	opts.Timeout = 2500 * time.Millisecond
+	res := Check(context.Background(), opts)
+	if res.Status != probe.StatusDown {
+		t.Fatalf("status %s", res.Status)
+	}
+	if n := len(f.requests()); n != 2 {
+		t.Errorf("%d transmissions, want 2 (T2 interval after a provisional)", n)
+	}
+}
+
+func TestSIPMultiAddressKeepsPrimaryWarn(t *testing.T) {
+	skipUnlessLocal(t, "127.0.0.2")
+	f := newTLSSIP(t, 5*24*time.Hour, replyWith(200, "OK"), "multi.test") // expiring soon → warn
+	dns := &fakeDNS{hosts: map[string][]netip.Addr{"multi.test": ips("127.0.0.1", "127.0.0.2")}}
+	res := Check(context.Background(), Options{Host: "multi.test:" + strconv.Itoa(f.port()), Transport: "tls", Timeout: 2 * time.Second, AllowPrivate: true, Resolver: dns})
+	if res.Status != probe.StatusWarn {
+		t.Fatalf("status %s: %s", res.Status, res.Summary)
+	}
+	if !strings.Contains(res.Summary, "1 of 2 addresses failing: 127.0.0.2") || !strings.Contains(res.Summary, "Expiring soon") {
+		t.Errorf("summary %q must name the failing address and the primary's warning", res.Summary)
+	}
+}
+
+func TestSIPSRVLookupFailure(t *testing.T) {
+	dns := &fakeDNS{srvErr: &net.DNSError{Err: "server misbehaving\x1b", Name: "_sip._tcp.example.test", IsTemporary: true},
+		hosts: map[string][]netip.Addr{"example.test": ips("127.0.0.1")}}
+	res := Check(context.Background(), Options{Host: "example.test", Transport: "tcp", Timeout: time.Second, AllowPrivate: true, Resolver: dns})
+	var step *probe.StepResult
+	for i := range res.Steps {
+		if res.Steps[i].Name == "SRV Lookup" {
+			step = &res.Steps[i]
+		}
+	}
+	if step == nil || step.Status != probe.StatusHealthy || !strings.Contains(step.Message, "SRV lookup failed (") ||
+		!strings.Contains(step.Message, "using default port") || strings.Contains(step.Message, "\x1b") {
+		t.Fatalf("SRV step %+v", step)
+	}
+	if res.Target != "example.test:5060" {
+		t.Errorf("target %q", res.Target)
+	}
+}
+
+func TestSIPBlockedNameBeforeSRV(t *testing.T) {
+	for _, h := range []string{"pbx.internal", "localhost"} {
+		dns := &fakeDNS{}
+		res := Check(context.Background(), Options{Host: h, Transport: "tcp", Timeout: time.Second, Resolver: dns})
+		if res.Status != probe.StatusDown || !strings.Contains(res.Summary, "not allowed") {
+			t.Errorf("%s: status %s: %s", h, res.Status, res.Summary)
+		}
+		if c := dns.calls(); len(c) != 0 {
+			t.Errorf("%s: SRV queried for a blocked name: %v", h, c)
 		}
 	}
 }

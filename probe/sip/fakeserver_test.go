@@ -235,6 +235,8 @@ func freePort(t *testing.T) int {
 type fakeDNS struct {
 	hosts map[string][]netip.Addr
 	srv   map[string][]*net.SRV
+	// srvErr, when set, is returned for every SRV query.
+	srvErr error
 
 	mu       sync.Mutex
 	srvCalls []string
@@ -252,6 +254,9 @@ func (d *fakeDNS) LookupSRV(_ context.Context, service, proto, name string) (str
 	d.mu.Lock()
 	d.srvCalls = append(d.srvCalls, q)
 	d.mu.Unlock()
+	if d.srvErr != nil {
+		return "", nil, d.srvErr
+	}
 	if recs, ok := d.srv[q]; ok {
 		return q + ".", recs, nil
 	}

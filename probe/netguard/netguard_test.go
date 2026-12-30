@@ -298,3 +298,17 @@ func TestIsAlwaysRefused(t *testing.T) {
 		t.Error("invalid address must be refused")
 	}
 }
+
+func TestCheckHostName(t *testing.T) {
+	for _, h := range []string{"localhost", "LOCALHOST.", "a.localhost", "metadata.google.internal", "x.internal."} {
+		if err := CheckHostName(h, false); !errors.Is(err, ErrBlockedIP) {
+			t.Errorf("%s: %v, want blocked", h, err)
+		}
+		if err := CheckHostName(h, true); err != nil {
+			t.Errorf("%s with allowPrivate: %v", h, err)
+		}
+	}
+	if err := CheckHostName("sip.example.com", false); err != nil {
+		t.Errorf("public name: %v", err)
+	}
+}
