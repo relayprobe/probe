@@ -169,7 +169,7 @@ func relayRoundTrip(ctx context.Context, t *txn, a *allocation, original netip.A
 	warmArrived := false
 	var sentAt []time.Time
 	var looped time.Duration
-	var sendErr error
+	var connErr error // a non-timeout error on A's connection ended the loop
 	got := false
 attempts:
 	for i := 0; i < relayAttempts; i++ {
@@ -177,7 +177,10 @@ attempts:
 		if !now.Before(stop) {
 			break
 		}
-		if sendErr = t.send(sendIndication(pub, tokens[i])); sendErr != nil {
+		if err := t.send(sendIndication(pub, tokens[i])); err != nil {
+			if !isTimeout(err) {
+				connErr = err
+			}
 			break
 		}
 		sentAt = append(sentAt, now)
@@ -187,6 +190,9 @@ attempts:
 			if err != nil {
 				if isTimeout(err) && ctx.Err() == nil {
 					continue attempts
+				}
+				if !isTimeout(err) {
+					connErr = err
 				}
 				break attempts
 			}
@@ -220,10 +226,11 @@ attempts:
 	if ctx.Err() != nil {
 		return inconclusive(ctxReason(ctx))
 	}
+	if connErr != nil {
+		// Not graded on time waited: the loop ended early, not by the budget.
+		return inconclusive("connection to the server failed during the round-trip: " + probe.CleanText(redact(connErr.Error(), password), maxTLSTextRunes))
+	}
 	if len(sentAt) == 0 {
-		if sendErr != nil && !isTimeout(sendErr) {
-			return inconclusive("could not send through the server connection: " + probe.CleanText(redact(sendErr.Error(), password), maxTLSTextRunes))
-		}
 		return inconclusive(reasonNoTime)
 	}
 	lost := fmt.Sprintf("no data came back through %s in %d attempts", r, len(sentAt))

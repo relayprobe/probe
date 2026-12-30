@@ -205,3 +205,35 @@ func TestRelayPeerRepliesWithOwnToken(t *testing.T) {
 		t.Errorf("B sent %d datagrams to R, want warm-up + reply", len(ps[0].payloads(f.relayed())))
 	}
 }
+
+// M6: the server drops the control connection mid-loop: inconclusive, and the
+// reason names the connection, not the time budget.
+func TestRelayConnectionLostMidLoop(t *testing.T) {
+	udp := newFakeUDPServer(t)
+	udp.handle(stunMsgBindingRequest, bindingEcho)
+	orig := peerBindingStreamPort
+	peerBindingStreamPort = int(netip.MustParseAddrPort(udp.addr()).Port())
+	t.Cleanup(func() { peerBindingStreamPort = orig })
+
+	s := newFakeTCPServer(t)
+	f := newFakeRelay(t, s, "127.0.0.1:0")
+	f.set(func(f *fakeRelay) { f.dropSend = true })
+	s.handle(stunMsgBindingRequest, func(r fakeRequest) []fakeReply {
+		return []fakeReply{{Data: stunMsg(stunMsgBindingResponse, r.TxID, xorAddrAttr(attrXORMappedAddress, netip.MustParseAddrPort(r.From.String()), r.TxID))}}
+	})
+	s.handle(stunMsgSendIndication, func(fakeRequest) []fakeReply {
+		s.mu.Lock()
+		c := s.lastConn
+		s.mu.Unlock()
+		_ = c.Close()
+		return nil
+	})
+	opts := relayOpts(s)
+	opts.URL = "turn:" + s.addr() + "?transport=tcp"
+	opts.TrustPeerNetwork = true
+	res := Check(context.Background(), opts)
+	assertNotRedRelay(t, res, "connection to the server failed during the round-trip")
+	if hasStep(res.Steps, stepRelayLoop, probe.StatusHealthy, reasonNoTimeText) {
+		t.Errorf("blamed the budget for a dropped connection: %+v", res.Steps)
+	}
+}
