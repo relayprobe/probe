@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"math/big"
 	"net"
 	"strings"
@@ -107,7 +108,7 @@ func TestDialFailures(t *testing.T) {
 		reason string
 		days   func(int) bool
 	}{
-		{"expired", -10 * day, -3*day - 12*time.Hour, true, []string{"a.test"}, "expired", func(d int) bool { return d == -3 }},
+		{"expired", -10 * day, -3*day - 12*time.Hour, true, []string{"a.test"}, "expired", func(d int) bool { return d == -4 }},
 		{"unknown authority", -day, 30*day + 12*time.Hour, false, []string{"a.test"}, "unknown authority", func(d int) bool { return d == 30 }},
 		{"hostname mismatch", -day, 30*day + 12*time.Hour, true, []string{"b.test"}, "hostname mismatch", func(d int) bool { return d == 30 }},
 	} {
@@ -185,5 +186,159 @@ func TestDialHandshakeFailureHasNoInfo(t *testing.T) {
 	conn, info, err := dial(t, ln.Addr().String(), []string{"a.test"}, nil)
 	if err == nil || conn != nil || info.Days != nil || info.VerifyErr != nil {
 		t.Fatalf("got %v %+v %v", conn, info, err)
+	}
+}
+
+// serveChain serves chain (leaf first) signed by key; returns the address.
+func serveChain(t *testing.T, chain [][]byte, key *ecdsa.PrivateKey) string {
+	t.Helper()
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: chain, PrivateKey: key}},
+		MinVersion:   tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				_ = c.(*tls.Conn).Handshake()
+				_, _ = c.Read(make([]byte, 1))
+			}()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func issue(t *testing.T, tmpl, parent *x509.Certificate, pub *ecdsa.PublicKey, signer *ecdsa.PrivateKey) *x509.Certificate {
+	t.Helper()
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, pub, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func newKey(t *testing.T) *ecdsa.PrivateKey {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+// chainServer builds root -> intermediate -> leaf with the given validity
+// offsets and leaf EKUs; returns address and a pool trusting the root.
+func chainServer(t *testing.T, interTo, leafFrom, leafTo time.Duration, eku []x509.ExtKeyUsage) (string, *x509.CertPool) {
+	t.Helper()
+	now := time.Now()
+	rk, ik, lk := newKey(t), newKey(t), newKey(t)
+	rootTmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Root"},
+		NotBefore: now.Add(-100 * day), NotAfter: now.Add(1000 * day), IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageCertSign}
+	root := issue(t, rootTmpl, rootTmpl, &rk.PublicKey, rk)
+	inter := issue(t, &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "Inter CA"},
+		NotBefore: now.Add(-100 * day), NotAfter: now.Add(interTo), IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageCertSign}, root, &ik.PublicKey, rk)
+	leaf := issue(t, &x509.Certificate{SerialNumber: big.NewInt(3), Subject: pkix.Name{CommonName: "leaf"},
+		NotBefore: now.Add(leafFrom), NotAfter: now.Add(leafTo), DNSNames: []string{"a.test"},
+		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}, ExtKeyUsage: eku,
+		KeyUsage: x509.KeyUsageDigitalSignature}, inter, &lk.PublicKey, ik)
+	pool := x509.NewCertPool()
+	pool.AddCert(root)
+	return serveChain(t, [][]byte{leaf.Raw, inter.Raw}, lk), pool
+}
+
+var serverAuth = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+
+func TestDialIntermediateChain(t *testing.T) {
+	addr, pool := chainServer(t, 500*day, -day, 60*day+12*time.Hour, serverAuth)
+	conn, info, err := dial(t, addr, []string{"a.test"}, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if st := Step(info, 1); st.Status != probe.StatusHealthy || info.Issuer != "Inter CA" {
+		t.Errorf("step %+v issuer %q", st, info.Issuer)
+	}
+}
+
+func TestDialExpiredIntermediateIsChainExpired(t *testing.T) {
+	addr, pool := chainServer(t, -2*day, -day, 60*day+12*time.Hour, serverAuth)
+	_, info, err := dial(t, addr, []string{"a.test"}, pool)
+	if err == nil || !errors.Is(info.VerifyErr, ErrChainExpired) {
+		t.Fatalf("err %v info %+v", err, info)
+	}
+	st := Step(info, 1)
+	if st.Status != probe.StatusDown || !strings.Contains(st.Message, "chain expired") || strings.Contains(st.Message, "days ago") {
+		t.Errorf("step %+v", st)
+	}
+}
+
+func TestDialNotYetValid(t *testing.T) {
+	addr, pool := chainServer(t, 500*day, 2*day, 60*day, serverAuth)
+	_, info, err := dial(t, addr, []string{"a.test"}, pool)
+	if err == nil || !errors.Is(info.VerifyErr, ErrNotYetValid) {
+		t.Fatalf("err %v info %+v", err, info)
+	}
+	if st := Step(info, 1); st.Status != probe.StatusDown || !strings.Contains(st.Message, "not yet valid") {
+		t.Errorf("step %+v", st)
+	}
+}
+
+func TestDialLeafWithoutServerAuthEKU(t *testing.T) {
+	addr, pool := chainServer(t, 500*day, -day, 60*day, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+	_, info, err := dial(t, addr, []string{"a.test"}, pool)
+	if err == nil || info.VerifyErr == nil {
+		t.Fatalf("err %v info %+v", err, info)
+	}
+	if st := Step(info, 1); st.Status != probe.StatusDown {
+		t.Errorf("step %+v", st)
+	}
+}
+
+func TestDialIPLiteralName(t *testing.T) {
+	addr, pool := chainServer(t, 500*day, -day, 60*day+12*time.Hour, serverAuth)
+	conn, info, err := dial(t, addr, []string{"127.0.0.1"}, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if info.MatchedName != "127.0.0.1" {
+		t.Errorf("MatchedName %q", info.MatchedName)
+	}
+	_, info, err = dial(t, addr, []string{"127.0.0.2"}, pool)
+	if err == nil || !errors.Is(info.VerifyErr, ErrHostnameMismatch) {
+		t.Errorf("err %v info %+v", err, info)
+	}
+}
+
+func TestExpiredLessThanADayAgo(t *testing.T) {
+	addr, pool := serve(t, "Test CA", -10*day, -2*time.Hour, "a.test")
+	_, info, err := dial(t, addr, []string{"a.test"}, pool)
+	if err == nil || info.Days == nil || *info.Days != -1 {
+		t.Fatalf("err %v info %+v", err, info)
+	}
+	st := Step(info, 1)
+	if !strings.Contains(st.Message, "expired") || !strings.Contains(st.Message, "1 day ago") || strings.Contains(st.Message, "expires") {
+		t.Errorf("message %q", st.Message)
+	}
+}
+
+func TestStepWithoutDaysMakesNoDaysClaim(t *testing.T) {
+	st := Step(Info{Issuer: "CA"}, 1)
+	if st.Status != probe.StatusHealthy || strings.Contains(st.Message, "days") {
+		t.Errorf("step %+v", st)
 	}
 }

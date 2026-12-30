@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"time"
 
@@ -20,6 +21,8 @@ var (
 	ErrExpired          = errors.New("expired")
 	ErrUnknownAuthority = errors.New("unknown authority")
 	ErrHostnameMismatch = errors.New("hostname mismatch")
+	ErrNotYetValid      = errors.New("not yet valid")
+	ErrChainExpired     = errors.New("chain expired") // leaf in date, an intermediate (or the root) is not
 )
 
 const (
@@ -70,7 +73,7 @@ func inspect(cs tls.ConnectionState, names []string, roots *x509.CertPool, info 
 	}
 	leaf := cs.PeerCertificates[0]
 	now := time.Now()
-	days := int(leaf.NotAfter.Sub(now).Hours() / 24)
+	days := int(math.Floor(leaf.NotAfter.Sub(now).Hours() / 24))
 	info.Days = &days
 	info.Issuer = leaf.Issuer.CommonName
 
@@ -84,7 +87,14 @@ func inspect(cs tls.ConnectionState, names []string, roots *x509.CertPool, info 
 		var ua x509.UnknownAuthorityError
 		switch {
 		case errors.As(err, &inv) && inv.Reason == x509.Expired:
-			info.VerifyErr = ErrExpired
+			switch {
+			case now.Before(leaf.NotBefore):
+				info.VerifyErr = ErrNotYetValid
+			case now.After(leaf.NotAfter):
+				info.VerifyErr = ErrExpired
+			default:
+				info.VerifyErr = ErrChainExpired
+			}
 		case errors.As(err, &ua):
 			info.VerifyErr = ErrUnknownAuthority
 		default:
@@ -110,31 +120,33 @@ func Step(info Info, rttMs int64) probe.StepResult {
 	if info.VerifyErr != nil {
 		st.Status = probe.StatusDown
 		st.Code = "INVALID"
-		msg := "Certificate " + probe.CleanText(info.VerifyErr.Error(), maxErrText)
+		msg := "Certificate " + probe.CleanText(info.VerifyErr.Error(), maxErrText) // e.g. "Certificate expired"
 		if info.Days != nil {
 			switch d := *info.Days; {
-			case d < 0:
+			case errors.Is(info.VerifyErr, ErrExpired) && d < -1:
 				msg += fmt.Sprintf(" · %d days ago", -d)
-			case d == 0:
-				msg += " · expires today"
-			default:
-				msg += fmt.Sprintf(" · %d days left", d)
+			case errors.Is(info.VerifyErr, ErrExpired) && d == -1:
+				msg += " · 1 day ago"
+			case errors.Is(info.VerifyErr, ErrExpired):
+				msg += " · today"
+			case d >= 0:
+				msg += fmt.Sprintf(" · leaf has %d days left", d)
 			}
 		}
 		st.Message = fmt.Sprintf("%s (%s)", msg, issuer)
 		return st
 	}
-	days := 0
-	if info.Days != nil {
-		days = *info.Days
-	}
 	st.Code = "VALID"
-	if days < warnDays {
-		st.Status = probe.StatusWarn
-		st.Message = fmt.Sprintf("Expiring soon · %d days left (%s)", days, issuer)
-	} else {
+	switch {
+	case info.Days == nil:
 		st.Status = probe.StatusHealthy
-		st.Message = fmt.Sprintf("Valid · expires in %d days (%s)", days, issuer)
+		st.Message = fmt.Sprintf("Valid (%s)", issuer)
+	case *info.Days < warnDays:
+		st.Status = probe.StatusWarn
+		st.Message = fmt.Sprintf("Expiring soon · %d days left (%s)", *info.Days, issuer)
+	default:
+		st.Status = probe.StatusHealthy
+		st.Message = fmt.Sprintf("Valid · expires in %d days (%s)", *info.Days, issuer)
 	}
 	if info.MatchedName != "" && info.MatchedName != info.primary {
 		st.Message += fmt.Sprintf(" · matched %s", probe.CleanText(info.MatchedName, maxErrText))
