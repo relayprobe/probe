@@ -206,6 +206,9 @@ func TestSIPOversizedHeader(t *testing.T) {
 			if res.Status != probe.StatusDown || !strings.Contains(optionsStep(t, res).Message, "malformed response") {
 				t.Fatalf("status %s step %+v", res.Status, optionsStep(t, res))
 			}
+			if res.TotalRTTMs != 0 {
+				t.Errorf("TotalRTTMs = %d, want 0 for a malformed response", res.TotalRTTMs)
+			}
 			if res.Coverage != probe.CoverageReachability {
 				t.Errorf("coverage %q", res.Coverage)
 			}
@@ -262,6 +265,13 @@ func TestSIPSilentServerWithinDeadline(t *testing.T) {
 			}
 			if res.Status != probe.StatusDown || res.Coverage != probe.CoverageReachability {
 				t.Fatalf("status %s coverage %q", res.Status, res.Coverage)
+			}
+			// No final response: no protocol RTT (the step keeps the wait).
+			if res.TotalRTTMs != 0 {
+				t.Errorf("TotalRTTMs = %d, want 0 without a final response", res.TotalRTTMs)
+			}
+			if st := optionsStep(t, res); st.RTTMs < 500 {
+				t.Errorf("OPTIONS step RTTMs = %d, want the elapsed wait", st.RTTMs)
 			}
 		})
 	}

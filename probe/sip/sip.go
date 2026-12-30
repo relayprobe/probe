@@ -301,9 +301,11 @@ func probeAddr(ctx context.Context, addr netip.Addr, p plan, timeout time.Durati
 	req := newRequest(p.uri, p.toHost, p.transport, conn.LocalAddr())
 	optStart := time.Now()
 	resp, err := transact(conn, p.transport == "udp", deadline, req)
-	out.rtt = time.Since(optStart).Milliseconds()
+	elapsed := time.Since(optStart).Milliseconds()
 	if err != nil {
-		step := probe.StepResult{Name: "SIP OPTIONS", Status: probe.StatusDown, Message: probe.CleanText(err.Error(), maxTLSTextRunes), RTTMs: out.rtt}
+		// No accepted final response: no protocol RTT (out.rtt stays 0); the
+		// step still shows how long the probe waited.
+		step := probe.StepResult{Name: "SIP OPTIONS", Status: probe.StatusDown, Message: probe.CleanText(err.Error(), maxTLSTextRunes), RTTMs: elapsed}
 		var nf *noFinalError
 		switch {
 		case errors.Is(err, errMalformed):
@@ -315,6 +317,7 @@ func probeAddr(ctx context.Context, addr netip.Addr, p plan, timeout time.Durati
 		return down(fmt.Sprintf("No SIP response on %s/%d (firewall may drop unknown IPs)", tr, p.port), step)
 	}
 
+	out.rtt = elapsed
 	st, cov, note := grade(resp.code)
 	msg := "SIP/2.0 " + resp.statusText()
 	if resp.server != "" {
