@@ -34,105 +34,124 @@ type allocation struct {
 // family is 0x01 (IPv4, attribute omitted) or 0x02 (IPv6, REQUESTED-ADDRESS-FAMILY).
 // c carries the username and password only; nil means no credentials.
 //
-// The first request is unauthenticated. A 401 challenge with credentials is
-// answered by one authenticated request (retried once on 438 Stale Nonce).
-// A 440 for the IPv6 family is retried once without it (IPv4 relay).
+// The first request is unauthenticated (allocateOpen). A 401 challenge with
+// credentials is answered by one authenticated request (allocateAuth).
 // A non-nil alloc means the server holds an allocation: the caller must
 // release it, even when step is down (malformed success). A non-nil alt
 // means 300 Try Alternate: the caller may follow it on a new connection.
 func allocate(t *txn, family byte, c *creds) (alloc *allocation, step probe.StepResult, cov probe.Coverage, alt *netip.AddrPort) {
-	start := time.Now()
 	var password string
 	if c != nil {
 		password = c.password
 	}
-	mk := func(status probe.Status, code, msg string) probe.StepResult {
-		return probe.StepResult{Name: stepAllocate, Status: status, Code: code, Message: msg, RTTMs: time.Since(start).Milliseconds()}
-	}
-	reach := probe.CoverageReachability
+	return allocateAuth(t, allocateOpen(t, family, password), c)
+}
 
-	attrs := []stunAttr{{typ: attrRequestedTransport, val: []byte{17, 0, 0, 0}}}
+// openAllocation is the graded outcome of the unauthenticated Allocate.
+type openAllocation struct {
+	alloc *allocation // non-nil: the server holds an (open-relay) allocation
+	step  probe.StepResult
+	cov   probe.Coverage
+	alt   *netip.AddrPort // 300 Try Alternate
+
+	challenged   bool       // 401: an authenticated request may follow
+	realm, nonce string     // from the 401 (either may be empty: malformed)
+	attrs        []stunAttr // request attributes after any 440 fallback
+	start        time.Time
+}
+
+func (o openAllocation) mk(status probe.Status, code, msg string) probe.StepResult {
+	return probe.StepResult{Name: stepAllocate, Status: status, Code: code, Message: msg, RTTMs: time.Since(o.start).Milliseconds()}
+}
+
+// allocateOpen sends the unauthenticated Allocate. A 440 for the IPv6 family
+// is retried once without it (IPv4 relay). password only redacts server text.
+func allocateOpen(t *txn, family byte, password string) openAllocation {
+	o := openAllocation{start: time.Now(), cov: probe.CoverageReachability}
+	o.attrs = []stunAttr{{typ: attrRequestedTransport, val: []byte{17, 0, 0, 0}}}
 	if family == 0x02 {
-		attrs = append(attrs, stunAttr{typ: attrRequestedAddressFamily, val: []byte{0x02, 0, 0, 0}})
+		o.attrs = append(o.attrs, stunAttr{typ: attrRequestedAddressFamily, val: []byte{0x02, 0, 0, 0}})
 	}
-
-	// RFC 8656 §7.2: 440 for an IPv6 REQUESTED-ADDRESS-FAMILY → one retry
-	// without the attribute (an IPv4 relay is still a relay to test).
-	ipv4Fallback := func(code int) bool {
-		if code != 440 || family != 0x02 {
-			return false
-		}
-		family, attrs = 0x01, attrs[:1]
-		return true
-	}
-
-	var (
-		msgType uint16
-		resp    map[uint16][]byte
-		txID    [12]byte
-		err     error
-		code    int
-		reason  string
-	)
+	retried := false
 	for {
-		msgType, resp, txID, err = doAllocate(t, attrs, nil)
+		msgType, resp, txID, err := doAllocate(t, o.attrs, nil)
 		if err != nil {
-			return nil, mk(notAnswering(err, password)), reach, nil
+			o.step = o.mk(notAnswering(err, password))
+			return o
 		}
 		if msgType == stunMsgAllocateSuccess {
 			a, ok := newAllocation(resp, txID, nil)
+			o.alloc = a
 			if !ok {
-				return a, mk(probe.StatusDown, "MALFORMED", "malformed Allocate success (no XOR-RELAYED-ADDRESS)"), reach, nil
+				o.step = o.mk(probe.StatusDown, "MALFORMED", "malformed Allocate success (no XOR-RELAYED-ADDRESS)")
+				return o
 			}
-			return a, mk(probe.StatusWarn, "OK", fmt.Sprintf("relay accepts unauthenticated allocations — open relay (%s)", a.relayed)), probe.CoverageAllocation, nil
+			o.step = o.mk(probe.StatusWarn, "OK", fmt.Sprintf("relay accepts unauthenticated allocations — open relay (%s)", a.relayed))
+			o.cov = probe.CoverageAllocation
+			return o
 		}
-		code, reason = parseErrorCode(resp[attrErrorCode])
+		code, reason := parseErrorCode(resp[attrErrorCode])
 		reason = serverText(reason, password)
-		if !ipv4Fallback(code) {
-			break
+		// RFC 8656 §7.2: 440 for an IPv6 REQUESTED-ADDRESS-FAMILY → one retry
+		// without the attribute (an IPv4 relay is still a relay to test).
+		if code == 440 && len(o.attrs) > 1 && !retried {
+			retried, o.attrs = true, o.attrs[:1]
+			continue
 		}
+		if code != 401 {
+			st, c, msg, alt := gradeAllocateError(code, reason, resp)
+			o.step, o.alt = o.mk(st, c, msg), alt
+			return o
+		}
+		o.challenged = true
+		o.realm, o.nonce = string(resp[attrRealm]), string(resp[attrNonce])
+		o.step = o.mk(probe.StatusHealthy, "401 AUTH", "401 challenge received — auth active; relay not verified (add credentials)")
+		return o
 	}
-	if code != 401 {
-		st, code, msg, alt := gradeAllocateError(code, reason, resp)
-		return nil, mk(st, code, msg), reach, alt
-	}
-	if c == nil {
-		return nil, mk(probe.StatusHealthy, "401 AUTH", "401 challenge received — auth active; relay not verified (add credentials)"), reach, nil
-	}
-	realm, nonce := string(resp[attrRealm]), string(resp[attrNonce])
-	if realm == "" || nonce == "" {
-		return nil, mk(probe.StatusDown, "401", "malformed 401 challenge (missing REALM/NONCE)"), reach, nil
-	}
+}
 
-	ac := &creds{username: c.username, password: c.password, realm: realm, nonce: nonce}
-	staleRetried := false
+// allocateAuth answers o's 401 challenge with credentials c (retried once on
+// 438 Stale Nonce, once without the IPv6 family on 440). Without a challenge
+// or without credentials it returns o's own outcome.
+func allocateAuth(t *txn, o openAllocation, c *creds) (alloc *allocation, step probe.StepResult, cov probe.Coverage, alt *netip.AddrPort) {
+	if !o.challenged || c == nil {
+		return o.alloc, o.step, o.cov, o.alt
+	}
+	reach := probe.CoverageReachability
+	if o.realm == "" || o.nonce == "" {
+		return nil, o.mk(probe.StatusDown, "401", "malformed 401 challenge (missing REALM/NONCE)"), reach, nil
+	}
+	attrs := o.attrs
+	ac := &creds{username: c.username, password: c.password, realm: o.realm, nonce: o.nonce}
+	staleRetried, familyRetried := false, false
 	for {
-		msgType, resp, txID, err = doAllocate(t, attrs, ac)
+		msgType, resp, txID, err := doAllocate(t, attrs, ac)
 		if err != nil {
-			return nil, mk(notAnswering(err, password)), reach, nil
+			return nil, o.mk(notAnswering(err, c.password)), reach, nil
 		}
 		if msgType == stunMsgAllocateSuccess {
 			a, ok := newAllocation(resp, txID, ac)
 			if !ok {
-				return a, mk(probe.StatusDown, "MALFORMED", "malformed Allocate success (no XOR-RELAYED-ADDRESS)"), reach, nil
+				return a, o.mk(probe.StatusDown, "MALFORMED", "malformed Allocate success (no XOR-RELAYED-ADDRESS)"), reach, nil
 			}
-			return a, mk(probe.StatusHealthy, "OK", fmt.Sprintf("Authenticated relay allocated (%s)", a.relayed)), probe.CoverageAllocation, nil
+			return a, o.mk(probe.StatusHealthy, "OK", fmt.Sprintf("Authenticated relay allocated (%s)", a.relayed)), probe.CoverageAllocation, nil
 		}
-		code, reason = parseErrorCode(resp[attrErrorCode])
-		reason = serverText(reason, password)
+		code, reason := parseErrorCode(resp[attrErrorCode])
+		reason = serverText(reason, c.password)
 		if code == 438 && !staleRetried {
 			staleRetried = true
 			refreshChallenge(ac, resp)
 			continue
 		}
-		if ipv4Fallback(code) {
+		if code == 440 && len(attrs) > 1 && !familyRetried {
+			familyRetried, attrs = true, attrs[:1]
 			continue
 		}
 		if code == 401 || code == 441 {
-			return nil, mk(probe.StatusDown, strconv.Itoa(code), fmt.Sprintf("credentials rejected (%d %s)", code, reason)), reach, nil
+			return nil, o.mk(probe.StatusDown, strconv.Itoa(code), fmt.Sprintf("credentials rejected (%d %s)", code, reason)), reach, nil
 		}
-		st, code, msg, alt := gradeAllocateError(code, reason, resp)
-		return nil, mk(st, code, msg), reach, alt
+		st, errCode, msg, alt := gradeAllocateError(code, reason, resp)
+		return nil, o.mk(st, errCode, msg), reach, alt
 	}
 }
 

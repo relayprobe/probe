@@ -73,21 +73,28 @@ func IsBlockedAddr(addr netip.Addr) bool {
 	return false
 }
 
-// alwaysBlockedPrefixes are refused even with allowPrivate: link-local
-// (incl. cloud metadata 169.254.169.254) and the AWS IPv6 metadata address.
+// alwaysBlockedPrefixes are refused as server-supplied addresses even with
+// allowPrivate: link-local (incl. cloud metadata 169.254.169.254), the AWS
+// IPv6 metadata address, and transition ranges whose embedded IPv4 cannot be
+// located reliably — local-use NAT64 64:ff9b:1::/48 (RFC 8215, operator-
+// chosen layout) and Teredo 2001::/32 (obfuscated client address).
 var alwaysBlockedPrefixes = mustParsePrefixes([]string{
 	"169.254.0.0/16",
 	"fe80::/10",
 	"fd00:ec2::254/128",
+	"64:ff9b:1::/48",
+	"2001::/32",
 })
 
 // AllowServerSupplied decides whether the probe may send to addr, an address
 // a server told it to use (ALTERNATE-SERVER, XOR-RELAYED-ADDRESS, SRV target)
 // while probing original (the target's resolved, already-vetted IP).
 //
-// IPv4 embedded in IPv6 (mapped, compatible, NAT64, 6to4) is decoded from both
-// before classifying. Link-local, metadata, unspecified, multicast and
-// broadcast addresses — raw or decoded — are always refused. Public addresses
+// IPv4 embedded in IPv6 (mapped, compatible, NAT64 64:ff9b::/96, 6to4) is
+// decoded from both before classifying. Link-local, metadata, unspecified,
+// multicast and broadcast addresses — raw or decoded — are always refused, as
+// are local-use NAT64 (64:ff9b:1::/48) and Teredo (2001::/32), whose embedded
+// IPv4 is never guessed (as original they never count as private). Public addresses
 // are allowed. A private or reserved addr is allowed only when allowPrivate is
 // set AND original is a private target (loopback, RFC 1918, ULA, CGNAT; see
 // isPrivateTarget), so a public server cannot point the probe inward even
@@ -125,15 +132,15 @@ func alwaysRefused(a netip.Addr) bool {
 }
 
 var (
-	nat64Prefix      = netip.MustParsePrefix("64:ff9b::/96")
-	nat64LocalPrefix = netip.MustParsePrefix("64:ff9b:1::/48")
-	sixToFourPrefix  = netip.MustParsePrefix("2002::/16")
-	compatPrefix     = netip.MustParsePrefix("::/96")
+	nat64Prefix     = netip.MustParsePrefix("64:ff9b::/96")
+	sixToFourPrefix = netip.MustParsePrefix("2002::/16")
+	compatPrefix    = netip.MustParsePrefix("::/96")
 )
 
 // embeddedIPv4 returns the IPv4 address embedded in a (IPv4-mapped, IPv4-
-// compatible ::a.b.c.d, NAT64 64:ff9b::/96 and 64:ff9b:1::/48 in the last 32
-// bits, 6to4 2002::/16 in bits 16–47), or a itself.
+// compatible ::a.b.c.d, NAT64 64:ff9b::/96 in the last 32 bits, 6to4
+// 2002::/16 in bits 16–47), or a itself. Local-use NAT64 64:ff9b:1::/48 is
+// deliberately not decoded: its layout is operator-chosen (RFC 6052 §2.2).
 func embeddedIPv4(a netip.Addr) netip.Addr {
 	a = a.Unmap()
 	if !a.Is6() {
@@ -141,7 +148,7 @@ func embeddedIPv4(a netip.Addr) netip.Addr {
 	}
 	b := a.As16()
 	switch {
-	case nat64Prefix.Contains(a), nat64LocalPrefix.Contains(a):
+	case nat64Prefix.Contains(a):
 		return netip.AddrFrom4([4]byte(b[12:16]))
 	case sixToFourPrefix.Contains(a):
 		return netip.AddrFrom4([4]byte(b[2:6]))
@@ -175,53 +182,81 @@ type Resolver interface {
 	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
 }
 
-// ResolvePublicIP resolves host and returns the first globally routable IP.
-// Callers MUST dial the returned IP directly (not the hostname) to prevent DNS
-// rebinding between validation and connection.
+// CheckAddr returns an error wrapping ErrBlockedIP when the probe may not
+// send to a (invalid, or blocked per IsBlockedAddr unless allowPrivate).
+func CheckAddr(a netip.Addr, allowPrivate bool) error {
+	a = a.WithZone("").Unmap()
+	if !a.IsValid() {
+		return fmt.Errorf("%w: invalid address", ErrBlockedIP)
+	}
+	if !allowPrivate && IsBlockedAddr(a) {
+		return fmt.Errorf("%w: %s", ErrBlockedIP, a)
+	}
+	return nil
+}
+
+// ResolvePublicIP resolves host and returns the first globally routable IP
+// (IPv4 preferred); see ResolvePublicIPs.
 func ResolvePublicIP(ctx context.Context, host string, r Resolver, allowPrivate bool) (netip.Addr, error) {
+	addrs, err := ResolvePublicIPs(ctx, host, r, allowPrivate)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	return addrs[0], nil
+}
+
+// ResolvePublicIPs resolves host (A and AAAA; nil r = net.DefaultResolver)
+// and returns every address, IPv4 first, each family in resolver order,
+// zone-stripped, unmapped and deduplicated. It fails if any address is
+// blocked (unless allowPrivate), so a split answer cannot smuggle in a
+// private IP. Callers MUST dial the returned IPs directly (not the hostname)
+// to prevent DNS rebinding between validation and connection.
+func ResolvePublicIPs(ctx context.Context, host string, r Resolver, allowPrivate bool) ([]netip.Addr, error) {
 	host = strings.TrimSpace(strings.Trim(host, "[]"))
 	if host == "" {
-		return netip.Addr{}, ErrEmptyHost
+		return nil, ErrEmptyHost
 	}
 	lower := strings.ToLower(host)
 	if !allowPrivate && (lower == "localhost" || strings.HasSuffix(lower, ".localhost") || strings.HasSuffix(lower, ".internal")) {
-		return netip.Addr{}, fmt.Errorf("%w: %s", ErrBlockedIP, host)
+		return nil, fmt.Errorf("%w: %s", ErrBlockedIP, host)
 	}
 
 	// Literal IP fast-path
 	if addr, err := netip.ParseAddr(host); err == nil {
 		addr = addr.WithZone("").Unmap()
-		if !allowPrivate && IsBlockedAddr(addr) {
-			return netip.Addr{}, fmt.Errorf("%w: %s", ErrBlockedIP, addr)
+		if err := CheckAddr(addr, allowPrivate); err != nil {
+			return nil, err
 		}
-		return addr, nil
+		return []netip.Addr{addr}, nil
 	}
 
 	if r == nil {
 		r = net.DefaultResolver
 	}
-
 	addrs, err := r.LookupNetIP(ctx, "ip", host)
 	if err != nil {
-		return netip.Addr{}, fmt.Errorf("dns lookup failed for %s: %w", host, err)
+		return nil, fmt.Errorf("dns lookup failed for %s: %w", host, err)
 	}
 	if len(addrs) == 0 {
-		return netip.Addr{}, fmt.Errorf("dns lookup returned no addresses for %s", host)
+		return nil, fmt.Errorf("dns lookup returned no addresses for %s", host)
 	}
 
-	// Reject if any returned IP is blocked (prevents split-response rebinding tricks).
-	var firstValid netip.Addr
+	var v4, v6 []netip.Addr
+	seen := make(map[netip.Addr]bool, len(addrs))
 	for _, a := range addrs {
 		a = a.WithZone("").Unmap()
-		if !allowPrivate && IsBlockedAddr(a) {
-			return netip.Addr{}, fmt.Errorf("%w: %s resolved to %s", ErrBlockedIP, host, a)
+		if err := CheckAddr(a, allowPrivate); err != nil {
+			return nil, fmt.Errorf("%w: %s resolved to %s", ErrBlockedIP, host, a)
 		}
-		if !firstValid.IsValid() && a.Is4() {
-			firstValid = a
+		if seen[a] {
+			continue
+		}
+		seen[a] = true
+		if a.Is4() {
+			v4 = append(v4, a)
+		} else {
+			v6 = append(v6, a)
 		}
 	}
-	if !firstValid.IsValid() {
-		firstValid = addrs[0].WithZone("").Unmap()
-	}
-	return firstValid, nil
+	return append(v4, v6...), nil
 }
