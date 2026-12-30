@@ -719,8 +719,8 @@ func TestTryAlternate(t *testing.T) {
 			if res.Status != tc.status {
 				t.Errorf("%s: status %s %q: %+v", tc.name, res.Status, res.Summary, res.Steps)
 			}
-			if tc.status == probe.StatusDown && !hasStep(res.Steps, "TLS Handshake", probe.StatusDown, "alternate") {
-				t.Errorf("%s: want a failed TLS handshake at the alternate: %+v", tc.name, res.Steps)
+			if tc.status == probe.StatusDown && !hasStep(res.Steps, "TLS Certificate", probe.StatusDown, "hostname mismatch") {
+				t.Errorf("%s: want a failed TLS Certificate step at the alternate: %+v", tc.name, res.Steps)
 			}
 			if tc.status == probe.StatusHealthy && len(alt.requests(stunMsgAllocateRequest)) != 1 {
 				t.Errorf("%s: alternate got no Allocate", tc.name)
@@ -787,4 +787,19 @@ func testCertWithPool(t *testing.T, pool *x509.CertPool, dnsName string) (*x509.
 	}
 	pool.AddCert(leaf)
 	return pool, tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}
+}
+
+func TestCheckTLSVerifyFailureReportsDays(t *testing.T) {
+	pool, _ := testCert(t, "localhost")
+	_, other := testCertWithPool(t, x509.NewCertPool(), "other.test")
+	setTestRootCAs(t, pool)
+	srv := newFakeTLSServer(t, goodOrOther(other))
+	_, port, _ := net.SplitHostPort(srv.addr())
+	res := Check(context.Background(), Options{URL: "turns:localhost:" + port, Timeout: 2 * time.Second, AllowPrivate: true})
+	if res.Status != probe.StatusDown || res.TLSDays == nil || *res.TLSDays < 89 {
+		t.Fatalf("status %s days %v: %+v", res.Status, res.TLSDays, res.Steps)
+	}
+	if !hasStep(res.Steps, "TLS Certificate", probe.StatusDown, "unknown authority") {
+		t.Errorf("steps %+v", res.Steps)
+	}
 }

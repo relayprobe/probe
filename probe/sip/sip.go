@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
-	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"fmt"
 	"net"
@@ -13,8 +13,16 @@ import (
 	"time"
 
 	"github.com/relayprobe/probe/probe"
+	"github.com/relayprobe/probe/probe/internal/tlsinfo"
 	"github.com/relayprobe/probe/probe/netguard"
 )
+
+// tlsRootCAs overrides the system roots for TLS dials; nil (the default) uses
+// the system pool. Tests set it.
+var tlsRootCAs *x509.CertPool
+
+// maxTLSTextRunes caps TLS messages that quote server-supplied text.
+const maxTLSTextRunes = 256
 
 // Options configures a lightweight RFC 3261 SIP OPTIONS probe.
 type Options struct {
@@ -125,36 +133,23 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 	if transport == "tls" {
 		tlsStart := time.Now()
 		d := &net.Dialer{Timeout: opts.Timeout}
-		tlsCfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
-		tc, err := (&tls.Dialer{NetDialer: d, Config: tlsCfg}).DialContext(ctx, "tcp", dialAddr)
+		tc, info, err := tlsinfo.Dial(ctx, d, dialAddr, []string{host}, tlsRootCAs)
 		tlsRTT := time.Since(tlsStart).Milliseconds()
 		if err != nil {
 			res.Status = probe.StatusDown
 			res.Summary = "SIP TLS handshake failed — check certificate and port 5061"
-			res.Steps = append(res.Steps, probe.StepResult{Name: "TLS Handshake", Status: probe.StatusDown, Message: err.Error(), RTTMs: tlsRTT})
+			if info.VerifyErr != nil {
+				res.TLSDays = info.Days
+				res.Steps = append(res.Steps, tlsinfo.Step(info, tlsRTT))
+			} else {
+				res.Steps = append(res.Steps, probe.StepResult{Name: "TLS Handshake", Status: probe.StatusDown, Message: probe.CleanText(err.Error(), maxTLSTextRunes), RTTMs: tlsRTT})
+			}
 			res.DurationMs = time.Since(start).Milliseconds()
 			return res
 		}
 		conn = tc
-		if tlsConn, ok := tc.(*tls.Conn); ok {
-			state := tlsConn.ConnectionState()
-			if len(state.PeerCertificates) > 0 {
-				cert := state.PeerCertificates[0]
-				days := int(time.Until(cert.NotAfter).Hours() / 24)
-				res.TLSDays = &days
-				st := probe.StatusHealthy
-				if days < 14 {
-					st = probe.StatusWarn
-				}
-				res.Steps = append(res.Steps, probe.StepResult{
-					Name:    "TLS Certificate",
-					Status:  st,
-					Code:    "VALID",
-					Message: fmt.Sprintf("Expires in %d days (%s)", days, cert.Issuer.CommonName),
-					RTTMs:   tlsRTT,
-				})
-			}
-		}
+		res.TLSDays = info.Days
+		res.Steps = append(res.Steps, tlsinfo.Step(info, tlsRTT))
 	} else {
 		d := &net.Dialer{Timeout: opts.Timeout}
 		c, err := d.DialContext(ctx, transport, dialAddr)
