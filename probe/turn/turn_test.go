@@ -118,6 +118,12 @@ func TestCheckAgainstMockSTUNAndTURN(t *testing.T) {
 	if res.Status != probe.StatusHealthy {
 		t.Fatalf("expected healthy, got %s (%s): %+v", res.Status, res.Summary, res.Steps)
 	}
+	if res.Coverage != probe.CoverageReachability {
+		t.Errorf("401 without creds: coverage = %q, want reachability", res.Coverage)
+	}
+	if res.DurationMs < res.TotalRTTMs {
+		t.Errorf("duration %d < binding rtt %d", res.DurationMs, res.TotalRTTMs)
+	}
 	if res.MappedIP != "203.0.113.42:54321" {
 		t.Errorf("unexpected mapped IP: %q", res.MappedIP)
 	}
@@ -294,6 +300,9 @@ func TestAuthenticatedTURNAllocate(t *testing.T) {
 	})
 	if okRes.Status != probe.StatusHealthy {
 		t.Fatalf("expected healthy for valid creds, got %s (%s): %+v", okRes.Status, okRes.Summary, okRes.Steps)
+	}
+	if okRes.Coverage != probe.CoverageAllocation {
+		t.Errorf("authed allocate: coverage = %q, want allocation", okRes.Coverage)
 	}
 	if okRes.RelayIP != "198.51.100.7:49152" {
 		t.Fatalf("expected relay IP 198.51.100.7:49152, got %q", okRes.RelayIP)

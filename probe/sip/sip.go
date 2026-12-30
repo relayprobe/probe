@@ -48,7 +48,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 			Status:     probe.StatusDown,
 			Summary:    "Unsupported SIP transport (use udp, tcp, or tls)",
 			CheckedAt:  start.UTC(),
-			TotalRTTMs: time.Since(start).Milliseconds(),
+			DurationMs: time.Since(start).Milliseconds(),
 		}
 	}
 
@@ -65,7 +65,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 				Status:     probe.StatusDown,
 				Summary:    fmt.Sprintf("Invalid SIP port %q", p),
 				CheckedAt:  start.UTC(),
-				TotalRTTMs: time.Since(start).Milliseconds(),
+				DurationMs: time.Since(start).Milliseconds(),
 			}
 		}
 		port = pn
@@ -78,7 +78,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 			Status:     probe.StatusDown,
 			Summary:    "Invalid SIP hostname",
 			CheckedAt:  start.UTC(),
-			TotalRTTMs: time.Since(start).Milliseconds(),
+			DurationMs: time.Since(start).Milliseconds(),
 		}
 	}
 	if port <= 0 {
@@ -94,6 +94,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		Kind:       "sip",
 		Target:     target,
 		Transport:  strings.ToUpper(transport),
+		Coverage:   probe.CoverageReachability,
 		Region:     opts.Region,
 		ProbeIP:    opts.ProbeIP,
 		CheckedAt:  start.UTC(),
@@ -107,7 +108,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		res.Status = probe.StatusDown
 		res.Summary = err.Error()
 		res.Steps = []probe.StepResult{{Name: "DNS & Safety", Status: probe.StatusDown, Message: err.Error(), RTTMs: dnsRTT}}
-		res.TotalRTTMs = time.Since(start).Milliseconds()
+		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
 	res.ResolvedIP = addr.String()
@@ -131,7 +132,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 			res.Status = probe.StatusDown
 			res.Summary = "SIP TLS handshake failed — check certificate and port 5061"
 			res.Steps = append(res.Steps, probe.StepResult{Name: "TLS Handshake", Status: probe.StatusDown, Message: err.Error(), RTTMs: tlsRTT})
-			res.TotalRTTMs = time.Since(start).Milliseconds()
+			res.DurationMs = time.Since(start).Milliseconds()
 			return res
 		}
 		conn = tc
@@ -161,7 +162,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 			res.Status = probe.StatusDown
 			res.Summary = fmt.Sprintf("SIP %s unreachable — check firewall / allowlist", strings.ToUpper(transport))
 			res.Steps = append(res.Steps, probe.StepResult{Name: "Connect", Status: probe.StatusDown, Message: err.Error()})
-			res.TotalRTTMs = time.Since(start).Milliseconds()
+			res.DurationMs = time.Since(start).Milliseconds()
 			return res
 		}
 		conn = c
@@ -177,7 +178,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		res.Status = probe.StatusDown
 		res.Summary = "Failed to send SIP OPTIONS"
 		res.Steps = append(res.Steps, probe.StepResult{Name: "SIP OPTIONS", Status: probe.StatusDown, Message: err.Error()})
-		res.TotalRTTMs = time.Since(start).Milliseconds()
+		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
 
@@ -187,10 +188,11 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		res.Status = probe.StatusDown
 		res.Summary = fmt.Sprintf("No SIP response on %s/%d (firewall may drop unknown IPs)", strings.ToUpper(transport), port)
 		res.Steps = append(res.Steps, probe.StepResult{Name: "SIP OPTIONS", Status: probe.StatusDown, Message: err.Error(), RTTMs: optRTT})
-		res.TotalRTTMs = time.Since(start).Milliseconds()
+		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
 
+	res.TotalRTTMs = optRTT
 	code := parseStatusCode(statusLine)
 	st := probe.StatusHealthy
 	msg := statusLine
@@ -211,6 +213,9 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		RTTMs:   optRTT,
 	})
 
+	if code >= 200 && code < 300 {
+		res.Coverage = probe.CoverageFull
+	}
 	res.Status = st
 	for _, s := range res.Steps {
 		if s.Status == probe.StatusWarn && res.Status == probe.StatusHealthy {
@@ -218,7 +223,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		}
 	}
 	res.Summary = fmt.Sprintf("%s responded %s (%d ms)", target, statusLine, optRTT)
-	res.TotalRTTMs = time.Since(start).Milliseconds()
+	res.DurationMs = time.Since(start).Milliseconds()
 	return res
 }
 

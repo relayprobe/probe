@@ -36,6 +36,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 
 	res := probe.CheckResult{
 		Kind:      "turn",
+		Coverage:  probe.CoverageReachability,
 		Target:    strings.TrimSpace(opts.URL),
 		Region:    opts.Region,
 		ProbeIP:   opts.ProbeIP,
@@ -47,7 +48,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		res.Status = probe.StatusDown
 		res.Summary = err.Error()
 		res.Steps = []probe.StepResult{{Name: "Parse URL", Status: probe.StatusDown, Message: err.Error()}}
-		res.TotalRTTMs = time.Since(start).Milliseconds()
+		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
 	res.Kind = "stun"
@@ -69,7 +70,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		res.Status = probe.StatusDown
 		res.Summary = err.Error()
 		res.Steps = []probe.StepResult{{Name: "DNS & Safety", Status: probe.StatusDown, Message: err.Error(), RTTMs: dnsRTT}}
-		res.TotalRTTMs = time.Since(start).Milliseconds()
+		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
 	res.ResolvedIP = addr.String()
@@ -91,7 +92,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		} else {
 			res.Steps = append(res.Steps, probe.StepResult{Name: "Connect", Status: probe.StatusDown, Message: err.Error()})
 		}
-		res.TotalRTTMs = time.Since(start).Milliseconds()
+		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
 	defer conn.Close()
@@ -113,7 +114,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		res.Status = probe.StatusDown
 		res.Summary = fmt.Sprintf("STUN Binding failed over %s — check port %d", strings.ToUpper(parsed.Transport), parsed.Port)
 		res.Steps = append(res.Steps, probe.StepResult{Name: "STUN Binding", Status: probe.StatusDown, Message: err.Error(), RTTMs: bindRTT})
-		res.TotalRTTMs = time.Since(start).Milliseconds()
+		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
 	msgType, attrs, err := parseSTUNMessage(resp, txID)
@@ -125,7 +126,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 		res.Status = probe.StatusDown
 		res.Summary = "Invalid STUN response from target"
 		res.Steps = append(res.Steps, probe.StepResult{Name: "STUN Binding", Status: probe.StatusDown, Message: detail, RTTMs: bindRTT})
-		res.TotalRTTMs = time.Since(start).Milliseconds()
+		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
 
@@ -136,6 +137,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 	if res.MappedIP != "" {
 		bindMsg = fmt.Sprintf("Mapped probe address: %s", res.MappedIP)
 	}
+	res.TotalRTTMs = bindRTT
 	res.Steps = append(res.Steps, probe.StepResult{Name: "STUN Binding", Status: probe.StatusHealthy, Code: "200 OK", Message: bindMsg, RTTMs: bindRTT})
 
 	// Step 4: TURN Allocate probe (for turn:/turns: endpoints)
@@ -145,6 +147,11 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 			res.RelayIP = relay
 		}
 		res.Steps = append(res.Steps, step)
+		if relay != "" {
+			res.Coverage = probe.CoverageAllocation
+		}
+	} else {
+		res.Coverage = probe.CoverageFull
 	}
 
 	res.Status = overallStatus(res.Steps)
@@ -156,7 +163,7 @@ func Check(ctx context.Context, opts Options) probe.CheckResult {
 	default:
 		res.Summary = fmt.Sprintf("%s unreachable via %s", res.Target, res.Transport)
 	}
-	res.TotalRTTMs = time.Since(start).Milliseconds()
+	res.DurationMs = time.Since(start).Milliseconds()
 	return res
 }
 

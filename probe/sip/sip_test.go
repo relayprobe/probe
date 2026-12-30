@@ -57,6 +57,9 @@ func TestCheckTCPMockSIP(t *testing.T) {
 	if res.Status != probe.StatusHealthy {
 		t.Fatalf("expected healthy, got %s (%s)", res.Status, res.Summary)
 	}
+	if res.Coverage != probe.CoverageFull {
+		t.Errorf("2xx: coverage = %q, want full", res.Coverage)
+	}
 	if len(res.Steps) < 2 || res.Steps[1].Code != "200" {
 		t.Fatalf("unexpected steps: %+v", res.Steps)
 	}

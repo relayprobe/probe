@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"runtime/debug"
 	"time"
@@ -40,7 +41,7 @@ type TurnCmd struct {
 	URL          string        `arg:"" help:"STUN/TURN URI (e.g. stun:stun.l.google.com:19302 or turns:turn.example.com:5349)."`
 	Username     string        `help:"Optional TURN username."`
 	Credential   string        `help:"Optional TURN credential."`
-	Timeout      time.Duration `default:"5s" help:"Probe timeout."`
+	Timeout      time.Duration `default:"10s" help:"Probe timeout."`
 	JSON         bool          `help:"Emit machine-readable JSON output."`
 	AllowPrivate bool          `default:"true" negatable:"" help:"Allow private/loopback targets."`
 }
@@ -60,7 +61,7 @@ func (c *TurnCmd) Run() error {
 type SipCmd struct {
 	Host         string        `arg:"" help:"SIP host or host:port (e.g. sip.example.com:5061)."`
 	Transport    string        `default:"tls" enum:"udp,tcp,tls" help:"SIP transport protocol."`
-	Timeout      time.Duration `default:"5s" help:"Probe timeout."`
+	Timeout      time.Duration `default:"10s" help:"Probe timeout."`
 	JSON         bool          `help:"Emit machine-readable JSON output."`
 	AllowPrivate bool          `default:"true" negatable:"" help:"Allow private/loopback targets."`
 }
@@ -91,15 +92,42 @@ func printResult(res probe.CheckResult, jsonOut bool) error {
 			return err
 		}
 	} else {
-		fmt.Printf("[%s] %s (%s) — %s (%d ms)\n", res.Status, res.Target, res.Transport, res.Summary, res.TotalRTTMs)
-		for _, s := range res.Steps {
-			fmt.Printf("  - %-16s [%-7s] %s (%d ms)\n", s.Name, s.Status, s.Message, s.RTTMs)
-		}
+		renderHuman(os.Stdout, res)
 	}
 	if res.Status == probe.StatusDown {
 		os.Exit(1)
 	}
 	return nil
+}
+
+func renderHuman(w io.Writer, res probe.CheckResult) {
+	_, _ = fmt.Fprintf(w, "[%s] %s (%s) — %s (%d ms)\n", res.Status, res.Target, res.Transport, res.Summary, res.DurationMs)
+	for _, s := range res.Steps {
+		_, _ = fmt.Fprintf(w, "  - %-16s [%-7s] %s (%d ms)\n", s.Name, s.Status, s.Message, s.RTTMs)
+	}
+	for _, a := range res.Addresses {
+		_, _ = fmt.Fprintf(w, "  * %-39s [%-7s] %s\n", a.IP, a.Status, a.Message)
+	}
+	switch res.Coverage {
+	case probe.CoverageRelay:
+		line := "relay verified"
+		if res.RelayRTTMs != nil {
+			line += fmt.Sprintf(" — relay RTT %d ms", *res.RelayRTTMs)
+		}
+		_, _ = fmt.Fprintln(w, "coverage:", line)
+		return
+	case probe.CoverageReachability:
+		if res.Kind == "turn" {
+			_, _ = fmt.Fprintln(w, "coverage: reachability only — add --username/--credential to test the relay")
+			return
+		}
+	}
+	if res.Coverage != "" {
+		_, _ = fmt.Fprintln(w, "coverage:", res.Coverage)
+	}
+	if res.RelayRTTMs != nil {
+		_, _ = fmt.Fprintf(w, "relay RTT %d ms\n", *res.RelayRTTMs)
+	}
 }
 
 func main() {
