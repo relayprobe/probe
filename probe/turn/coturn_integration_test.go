@@ -60,6 +60,15 @@ func coturnCheck(t *testing.T, transport, user, pass string) probe.CheckResult {
 	return Check(context.Background(), opts)
 }
 
+func stepByName(res probe.CheckResult, name string) *probe.StepResult {
+	for i := range res.Steps {
+		if res.Steps[i].Name == name {
+			return &res.Steps[i]
+		}
+	}
+	return nil
+}
+
 func TestCoturnRelayRoundTrip(t *testing.T) {
 	for _, transport := range []string{"udp", "tcp"} {
 		t.Run(transport, func(t *testing.T) {
@@ -67,10 +76,8 @@ func TestCoturnRelayRoundTrip(t *testing.T) {
 			if res.Status != probe.StatusHealthy || res.Coverage != probe.CoverageRelay {
 				t.Fatalf("status=%s coverage=%s summary=%q steps=%+v", res.Status, res.Coverage, res.Summary, res.Steps)
 			}
-			// Loopback loops finish in under a millisecond, so the integer
-			// millisecond value may legitimately be 0: assert it is reported.
-			if res.RelayRTTMs == nil || *res.RelayRTTMs < 0 {
-				t.Fatalf("relay_rtt_ms not reported: %v", res.RelayRTTMs)
+			if res.RelayRTTMs == nil || *res.RelayRTTMs <= 0 {
+				t.Fatalf("relay_rtt_ms = %v, want > 0", res.RelayRTTMs)
 			}
 		})
 	}
@@ -80,6 +87,9 @@ func TestCoturnWrongPasswordIsDown(t *testing.T) {
 	res := coturnCheck(t, "udp", coturnUser, "wrong-password")
 	if res.Status != probe.StatusDown {
 		t.Fatalf("status=%s summary=%q steps=%+v", res.Status, res.Summary, res.Steps)
+	}
+	if st := stepByName(res, stepAllocate); st == nil || st.Status != probe.StatusDown || !strings.Contains(st.Message, "credentials rejected") {
+		t.Fatalf("want a down %q step blaming rejected credentials, got %+v", stepAllocate, res.Steps)
 	}
 	if strings.Contains(fmt.Sprint(res), "wrong-password") {
 		t.Fatal("credential leaked into result")
@@ -97,13 +107,17 @@ func TestCoturnNoCredentialsIsReachability(t *testing.T) {
 // fail with 486 (default lifetime is 10 minutes), so three successes in a row
 // prove each one was released. coturn frees a refreshed-to-zero allocation (and
 // its quota slot) on its ~1 s cleanup timer rather than synchronously, so the
-// credentialed checks are spaced by coturnReleaseLag (see coturnCheck); an immediate retry would get a
-// transient 486 even though the Refresh LIFETIME=0 succeeded.
+// credentialed checks are spaced by coturnReleaseLag (see coturnCheck); an
+// immediate retry would get a transient 486 even though the Refresh
+// LIFETIME=0 succeeded.
 func TestCoturnReleaseFreesQuota(t *testing.T) {
 	for i := 1; i <= 3; i++ {
 		res := coturnCheck(t, "udp", coturnUser, coturnPass)
 		if res.Status != probe.StatusHealthy || res.Coverage == probe.CoverageReachability {
 			t.Fatalf("check %d: status=%s coverage=%s summary=%q steps=%+v", i, res.Status, res.Coverage, res.Summary, res.Steps)
+		}
+		if st := stepByName(res, stepRelease); st == nil || st.Status != probe.StatusHealthy {
+			t.Fatalf("check %d: %q step = %+v, want healthy", i, stepRelease, st)
 		}
 	}
 }

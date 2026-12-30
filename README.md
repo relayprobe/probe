@@ -33,7 +33,7 @@ Every result carries a `coverage` field saying how much was actually proved. A g
 | Coverage | Meaning |
 |---|---|
 | `reachability` | The endpoint answered (STUN Binding; TURN challenged for auth; SIP replied with a non-2xx final response). Nothing deeper was tested. |
-| `allocation` | TURN credentials were accepted and a relay was allocated, but the relay path itself was not verified. |
+| `allocation` | A relay was allocated (credentials accepted, or an open relay accepted an unauthenticated Allocate), but the relay path itself was not verified. |
 | `relay` | A token was sent through the relay and came back: media verified both ways. |
 | `full` | Everything the check can test was tested (STUN Binding ok; SIP 2xx). |
 
@@ -48,11 +48,11 @@ With `--username` and `--credential`, after a successful Allocate the probe **is
 
 If the token does not come back, the result depends on whether our side can be ruled out:
 
-- **Trusted network** (`--trust-network`, or `TrustPeerNetwork` in the library): the host has unrestricted UDP, so the relay is at fault → `down`.
+- **Trusted network** (`--trust-network`, or `TrustPeerNetwork` in the library): the host has unrestricted UDP, so the relay is at fault → `down`. The exception: when the peer address could only be guessed (the local route IP, e.g. the IPv6→IPv4 fallback), the result is always inconclusive, even with `--trust-network`.
 - **Otherwise** the probe only goes red when it can show it has no NAT/filtering in the way; if not, the result is `healthy` with `coverage: allocation` and an "inconclusive from this network" note.
 
 NAT caveat: behind a NAT or egress firewall the peer socket may be unreachable from the relay, so the test cannot tell a broken relay from a restrictive network. Run it from a host with a public IP (or 1:1 NAT) and pass `--trust-network`.
-A relay that advertises a private address (e.g. coturn without `external-ip`) is `down`.
+A relay that advertises a private address (e.g. coturn without `external-ip`) is `down`, unless the target itself is private and private targets are allowed (the CLI default; `AllowPrivate` in the library).
 
 Limitations:
 
@@ -81,6 +81,11 @@ Check out **[relayprobe.com](https://relayprobe.com)**.
 go test -race ./...
 go build -o bin/relayprobe ./cmd/relayprobe
 
-# real-coturn integration tests (needs coturn on :3478, see testdata/turnserver.conf)
-go test -tags=coturn ./probe/turn/ -run Coturn
+# real-coturn integration tests (~10 s): start coturn, then point COTURN_ADDR at it
+# (default 127.0.0.1:3478). testdata/turnserver.conf is for CI/throwaway hosts only.
+docker run -d --name relayprobe-coturn-test --network host \
+  -v "$PWD/testdata/turnserver.conf:/etc/coturn/turnserver.conf:ro" \
+  coturn/coturn:4.7.0 -c /etc/coturn/turnserver.conf
+COTURN_ADDR=127.0.0.1:3478 go test -tags=coturn ./probe/turn/ -run Coturn
+docker rm -f relayprobe-coturn-test
 ```

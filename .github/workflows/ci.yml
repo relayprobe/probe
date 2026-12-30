@@ -42,7 +42,12 @@ jobs:
           done
           docker logs coturn
           exit 1
-      - run: go test -tags=coturn -count=1 ./probe/turn/ -run Coturn
+      - name: Integration tests
+        run: |
+          set -o pipefail
+          go test -tags=coturn -count=1 -v ./probe/turn/ -run Coturn | tee coturn-test.log
+          # a vacuous pass (tests not compiled/selected) must fail the job
+          grep -q -- '--- PASS: TestCoturnRelayRoundTrip' coturn-test.log
       - name: coturn logs
         if: failure()
         run: docker logs coturn

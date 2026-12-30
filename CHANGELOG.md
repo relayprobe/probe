@@ -5,7 +5,7 @@ All notable changes to `relayprobe` (formerly `tempophone-probe`) will be docume
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## v0.4.0
+## [0.4.0] - 2026-12-30
 
 Verdicts now say what they verified, and a credentialed TURN check proves media
 actually flows through the relay.
@@ -13,10 +13,11 @@ actually flows through the relay.
 ### Verdict changes customers will see
 - TURN Allocate errors that were warn become **down** (403, 442, 508, 401/441 after credentials, timeouts, malformed replies). 486 (quota reached) stays warn.
 - SIP 404/405 and other 4xx (and 3xx, 6xx, 501): warn → **healthy** (`reachability`: the server is alive and speaks SIP). 5xx other than 501 and no final response stay down.
-- Credentialed TURN where media does not flow: healthy → **down** (when the probe's network is trusted; otherwise healthy with `coverage: allocation` and an "inconclusive" note).
-- Open relays (an unauthenticated Allocate succeeds): healthy → **warn**; the allocation is released at once.
+- Credentialed TURN where media does not flow: healthy → **down** (when the probe's network is trusted; otherwise healthy with `coverage: allocation` and an "inconclusive" note). It is always inconclusive when the peer address could only be guessed (the local route IP, e.g. the IPv6→IPv4 fallback), even with `--trust-network`.
+- Open relays (an unauthenticated Allocate succeeds): healthy → **warn**; the allocation is released after the check (immediately when no credentials are given).
 
 ### Added
+- Mock authenticated RFC 5766 TURN server tests verifying `MESSAGE-INTEGRITY` HMAC-SHA1 retry (200 OK relay allocation and 403 auth failure).
 - `coverage` on every result: `reachability`, `allocation`, `relay` or `full`.
 - Relay round-trip with credentials: the probe is its own peer, sends a token through the relay and back (`Relay Permission`, `Relay Round-trip` steps) and reports `relay_rtt_ms`.
 - `Options.TrustPeerNetwork` / CLI `--trust-network`: declare that this host has unrestricted UDP, so a failed round-trip is reported as down rather than inconclusive.
@@ -27,7 +28,15 @@ actually flows through the relay.
 - New status value **`unknown`**: used only when nothing could be tested from this probe (e.g. every address unroutable). Not a failure; exit code stays 0.
 - Integration tests against a real coturn (`go test -tags=coturn`) and a `coturn` CI job.
 
-### Changed (JSON)
+### Changed
+- **Renamed to RelayProbe.** Module path is now `github.com/relayprobe/probe` (was `github.com/tempophone/probe`); update imports when upgrading. CLI binary renamed `tempophone-probe` → `relayprobe` (`go install github.com/relayprobe/probe/cmd/relayprobe@latest`).
+- SIP probes now identify as `User-Agent: RelayProbe/0.3 (+https://relayprobe.com/probes)` with `From`/`Via`/`Call-ID` on the dedicated probe domain `probe.relayprobe.net`.
+- A measured relay loop under 1 ms is reported as `relay_rtt_ms: 1`, never 0.
+
+### Fixed
+- SIP result `CLICommand` printed a non-existent `tempophone check sip …` command; it now prints `relayprobe sip …`.
+
+### Changed (JSON and behaviour)
 - `coverage` (string); **omitted** when `status` is `unknown`.
 - `relay_rtt_ms` (omitted unless a relay round-trip was measured).
 - `duration_ms` is the wall time of the whole check (what `total_rtt_ms` used to be).
@@ -38,18 +47,6 @@ actually flows through the relay.
 - Server-supplied text is sanitised before it reaches messages.
 - CLI default `--timeout` is 10 s (was 5 s); a check finishes within the timeout plus 250 ms, including release.
 - Credentials never appear in step messages, summaries or errors.
-
-## [Unreleased]
-
-### Changed
-- **Renamed to RelayProbe.** Module path is now `github.com/relayprobe/probe` (was `github.com/tempophone/probe`); update imports when upgrading. CLI binary renamed `tempophone-probe` → `relayprobe` (`go install github.com/relayprobe/probe/cmd/relayprobe@latest`).
-- SIP probes now identify as `User-Agent: RelayProbe/0.3 (+https://relayprobe.com/probes)` with `From`/`Via`/`Call-ID` on the dedicated probe domain `probe.relayprobe.net`.
-
-### Fixed
-- SIP result `CLICommand` printed a non-existent `tempophone check sip …` command; it now prints `relayprobe sip …`.
-
-### Added
-- Mock authenticated RFC 5766 TURN server tests verifying `MESSAGE-INTEGRITY` HMAC-SHA1 retry (200 OK relay allocation and 403 auth failure).
 
 ## [0.2.0] - 2026-12-27
 

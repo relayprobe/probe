@@ -176,7 +176,7 @@ attempts:
 	}
 
 	if got {
-		ms := looped.Milliseconds()
+		ms := max(looped.Milliseconds(), 1) // a measured loop is never reported as 0
 		cov = probe.CoverageRelay
 		steps = append(steps, probe.StepResult{Name: stepRelayLoop, Status: probe.StatusHealthy, Code: "OK",
 			Message: fmt.Sprintf("media relayed both ways via %s", r), RTTMs: ms})

@@ -715,7 +715,7 @@ func TestTryAlternate(t *testing.T) {
 				return allocErrorFor(r, 300, "Try Alternate", alternateAttr(altAP))
 			})
 			_, port, _ := net.SplitHostPort(first.addr())
-			res := Check(context.Background(), Options{URL: "turns:localhost:" + port, Timeout: 2 * time.Second, AllowPrivate: true})
+			res := Check(context.Background(), Options{URL: "turns:localhost:" + port, Resolver: addrs("127.0.0.1"), Timeout: 2 * time.Second, AllowPrivate: true})
 			if res.Status != tc.status {
 				t.Errorf("%s: status %s %q: %+v", tc.name, res.Status, res.Summary, res.Steps)
 			}
@@ -795,7 +795,7 @@ func TestCheckTLSVerifyFailureReportsDays(t *testing.T) {
 	setTestRootCAs(t, pool)
 	srv := newFakeTLSServer(t, goodOrOther(other))
 	_, port, _ := net.SplitHostPort(srv.addr())
-	res := Check(context.Background(), Options{URL: "turns:localhost:" + port, Timeout: 2 * time.Second, AllowPrivate: true})
+	res := Check(context.Background(), Options{URL: "turns:localhost:" + port, Resolver: addrs("127.0.0.1"), Timeout: 2 * time.Second, AllowPrivate: true})
 	if res.Status != probe.StatusDown || res.TLSDays == nil || *res.TLSDays < 89 {
 		t.Fatalf("status %s days %v: %+v", res.Status, res.TLSDays, res.Steps)
 	}
