@@ -276,3 +276,12 @@ adopting it. CHANGELOG/README document the verdict changes.
 Internal structure (e.g. a transaction helper shared by Binding/Allocate/
 Refresh/CreatePermission), exact message wording, test layout, coturn config
 details.
+
+## Amendments after final review (2026-12-30)
+
+- **Relay proof:** B answers each request token with its own random reply token, and A accepts a Data indication only if its XOR-PEER-ADDRESS IP is B's — so a server that reflects Send → Data without relaying cannot earn `relay`.
+- **Fair window before a trusted-network down:** a lost token counts against the relay only after a loop of ≥ max(300 ms, 2× Allocate RTT), and an unanswered CreatePermission only after ≥ max(1 s, 2× Allocate RTT) — less time proves nothing about the server.
+- **Budget or cancellation → inconclusive:** a CreatePermission or loop that was cut short by the budget (or never sent) or by a cancelled context is inconclusive, never down — no red the probe itself caused.
+- **Second redirect → warn:** an alternate that redirects again is warn, not down, because the one-redirect limit is ours, not a server failure.
+
+Known limit: a cancel or budget exhaustion *before* the relay test (DNS, connect, Binding, Allocate) can still grade down. Consumers should discard the results of cancelled checks.
