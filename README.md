@@ -71,6 +71,15 @@ Limitations:
 - If the response to the authenticated Allocate is lost over UDP, the probe sends one blind release (Refresh `LIFETIME=0`, not awaited); if that is lost too, the allocation lives until its server-side lifetime. Over TCP/TLS it ends with the connection.
 - On a TURN `300 Try Alternate` redirect the probe follows it once and sends its credentials (as an HMAC, not in clear) to the alternate server; a second redirect is reported as `warn` and not followed.
 
+### Server-supplied addresses (library)
+
+A TURN server chooses some of the addresses the probe contacts: the `ALTERNATE-SERVER` of a redirect, the relayed address of the relay test, and (after a redirect) the alternate's IP that the peer socket's Binding goes to. By default any public address and port is accepted, so a hostile server can point the probe at a host and port of its choosing (over TCP, the result shows whether that port accepted a connection). Services that run checks for untrusted users should restrict this:
+
+- `AlternatePorts []uint16` — the only ports a redirect may name (e.g. `3478, 5349, 443`). Not applied to the relayed address, whose port is ephemeral.
+- `ServerSuppliedGuard func(netip.AddrPort) error` — called for every server-supplied address before anything is sent to it (e.g. to apply your own blocklist). A non-nil error refuses it.
+
+A refused address is never contacted; the step reports `BLOCKED` (`down`) naming only the address — the guard's error text is not shown. Both run in addition to the built-in private/reserved-range check, never instead of it. The CLI sets neither.
+
 ## Verdict changes in v0.4.0
 
 - TURN Allocate errors that were warn are now down (403/508/timeouts…); 486 stays warn.

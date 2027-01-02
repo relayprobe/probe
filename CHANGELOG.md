@@ -5,6 +5,15 @@ All notable changes to `relayprobe` (formerly `tempophone-probe`) will be docume
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2027-01-02
+
+### Security
+- A hostile TURN server could make the probe connect to any public host and port by answering `300 Try Alternate` with an `ALTERNATE-SERVER` of its choosing (only private and reserved ranges were refused); over TCP/TLS the result revealed whether that port accepted a connection. Embedders can now restrict every server-supplied destination:
+  - `turn.Options.AlternatePorts` — the only ports a redirect may name (empty = any). It does not apply to the relayed address.
+  - `turn.Options.ServerSuppliedGuard func(netip.AddrPort) error` — vets the `ALTERNATE-SERVER`, the relayed address (`XOR-RELAYED-ADDRESS`) and the address the relay test's peer socket sends its Binding to (the alternate's IP after a redirect), before anything is dialled or sent to them. nil = no extra restriction.
+
+  A refused alternate or relayed address is not contacted and its step is `BLOCKED` (`down`), naming only the address; the guard's error text is never shown. A refused peer-Binding address only skips that Binding. Both run after the built-in private/reserved-range check, never instead of it. Defaults (and the CLI) are unchanged.
+
 ## [0.4.0] - 2026-12-30
 
 Verdicts now say what they verified, and a credentialed TURN check proves media

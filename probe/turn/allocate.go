@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/relayprobe/probe/probe"
-	"github.com/relayprobe/probe/probe/netguard"
 )
 
 const (
@@ -298,14 +297,19 @@ func release(t *txn, a *allocation) probe.StepResult {
 }
 
 // dialAlternate opens a connection to a 300 Try Alternate server. The address
-// must pass netguard.AllowServerSupplied against original (the target IP); TLS verifies parsed.Host (the original
-// hostname), not the alternate's IP. On failure tx is nil and steps explain.
+// must pass vetServerSupplied against original (the target IP) — the
+// private/reserved check, then opts.AlternatePorts and opts.ServerSuppliedGuard
+// — before it is dialled; TLS verifies parsed.Host (the original hostname),
+// not the alternate's IP. On failure tx is nil and steps explain.
 func dialAlternate(ctx context.Context, parsed ParsedURL, original netip.Addr, alt netip.AddrPort, opts Options) (*txn, []probe.StepResult) {
 	ip := alt.Addr().WithZone("").Unmap()
 	alt = netip.AddrPortFrom(ip, alt.Port())
-	if err := netguard.AllowServerSupplied(ip, original, opts.AllowPrivate); err != nil {
-		return nil, []probe.StepResult{{Name: stepAlternate, Status: probe.StatusDown, Code: "BLOCKED",
-			Message: fmt.Sprintf("alternate server %s is not allowed (private or reserved range)", alt)}}
+	if err := vetServerSupplied(alt, original, opts, opts.AlternatePorts); err != nil {
+		msg := fmt.Sprintf("alternate server %s is not allowed (private or reserved range)", alt)
+		if errors.Is(err, errRefusedByPolicy) {
+			msg = fmt.Sprintf("alternate server %s is not allowed by this probe's policy", alt)
+		}
+		return nil, []probe.StepResult{{Name: stepAlternate, Status: probe.StatusDown, Code: "BLOCKED", Message: msg}}
 	}
 	conn, tlsStep, _, err := dialTransport(ctx, parsed, alt.String(), opts.Timeout)
 	var steps []probe.StepResult

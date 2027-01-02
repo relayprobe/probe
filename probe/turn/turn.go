@@ -31,6 +31,27 @@ type Options struct {
 	TrustPeerNetwork bool
 	// Resolver resolves the target host; nil uses net.DefaultResolver.
 	Resolver netguard.Resolver
+	// AlternatePorts, when non-empty, lists the only ports a 300 Try
+	// Alternate redirect may name; a redirect to any other port is not
+	// followed (step "Try Alternate", BLOCKED). It does not apply to the
+	// relayed address, whose port the server picks from its ephemeral range.
+	// Empty allows any port.
+	AlternatePorts []uint16
+	// ServerSuppliedGuard, when set, vets every address a server tells the
+	// probe to contact — the ALTERNATE-SERVER of a redirect, the relayed
+	// address (XOR-RELAYED-ADDRESS) of the relay round-trip, and the address
+	// the relay test's peer socket sends its Binding to (the alternate's IP
+	// after a redirect; otherwise the target's own IP) — before
+	// anything is dialled or sent to it. A non-nil error refuses it: nothing
+	// is sent, and the step reports BLOCKED naming only the address (the
+	// error's text is never shown). It runs after, never instead of, the
+	// built-in private/reserved-range check (netguard.AllowServerSupplied).
+	// The address is exactly what would be contacted: unmapped and
+	// zone-free (IPv6 transition addresses embedding an IPv4 — 6to4, NAT64,
+	// IPv4-compatible — are refused before the guard is asked). The guard
+	// may be called from several goroutines and more than once per check.
+	// nil allows all.
+	ServerSuppliedGuard func(netip.AddrPort) error
 }
 
 // Check runs a live STUN Binding check and, for turn:/turns: URLs, a lightweight

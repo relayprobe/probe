@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/relayprobe/probe/probe"
-	"github.com/relayprobe/probe/probe/netguard"
 )
 
 const (
@@ -71,7 +70,10 @@ func relayRoundTrip(ctx context.Context, t *txn, a *allocation, original netip.A
 	}
 
 	// R is server-supplied: vet it before anything is sent to it.
-	if err := netguard.AllowServerSupplied(r.Addr(), original, opts.AllowPrivate); err != nil {
+	if err := vetServerSupplied(r, original, opts, nil); err != nil {
+		if errors.Is(err, errRefusedByPolicy) {
+			return loop(probe.StatusDown, "BLOCKED", fmt.Sprintf("relay address %s is not allowed by this probe's policy", r))
+		}
 		return loop(probe.StatusDown, "BLOCKED", fmt.Sprintf("relay advertises private address %s — check the server's external IP setting", r.Addr()))
 	}
 
@@ -104,7 +106,11 @@ func relayRoundTrip(ctx context.Context, t *txn, a *allocation, original netip.A
 	var pub netip.AddrPort
 	source := peerAddrRoute
 	srv := netip.AddrPortFrom(server.Addr().WithZone("").Unmap(), server.Port())
-	if srv.Addr().Is6() == r.Addr().Is6() {
+	// After a redirect srv is the alternate's IP (on stream transports with
+	// our fixed UDP port): server-supplied, so it is vetted like R. A refusal
+	// skips B's Binding; the fallbacks below pick the peer address.
+	srvAllowed := vetServerSupplied(srv, original, opts, nil) == nil
+	if srvAllowed && srv.Addr().Is6() == r.Addr().Is6() {
 		if ap, ok := peerBinding(b, srv, time.Now().Add(min(peerBindingWait, time.Until(stop)/3))); ok {
 			pub, source = ap, peerAddrLearned
 		}
