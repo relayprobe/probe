@@ -71,6 +71,17 @@ Limitations:
 - If the response to the authenticated Allocate is lost over UDP, the probe sends one blind release (Refresh `LIFETIME=0`, not awaited); if that is lost too, the allocation lives until its server-side lifetime. Over TCP/TLS it ends with the connection.
 - On a TURN `300 Try Alternate` redirect the probe follows it once and sends its credentials (as an HMAC, not in clear) to the alternate server; a second redirect is reported as `warn` and not followed.
 
+### Server-supplied addresses (library)
+
+A TURN server chooses some of the addresses the probe contacts: the `ALTERNATE-SERVER` of a redirect, the relayed address of the relay test, and (after a redirect) the alternate's IP that the peer socket's Binding goes to. By default any public address and port is accepted, so a hostile server can point the probe at a host and port of its choosing (over TCP, the result shows whether that port accepted a connection). Services that run checks for untrusted users should restrict this:
+
+- `AlternatePorts []uint16` — the only ports a redirect may name (e.g. `3478, 5349, 443`). Not applied to the relayed address, whose port is ephemeral.
+- `ServerSuppliedGuard func(ctx context.Context, addr netip.AddrPort) error` — called with the check's context for every server-supplied address before anything is sent to it (e.g. to apply your own blocklist). A non-nil error refuses it. For the IPv6 transition forms netguard decodes (6to4, NAT64 `64:ff9b::/96`, IPv4-compatible) it is asked about the embedded IPv4 as well; SIIT `::ffff:0:0/96` and NAT64 network-specific prefixes are not decoded.
+
+A refused address is never contacted. Because the refusal is the probe's choice, not the server's failure, it never turns a check red: the redirect is not followed (or the relay test is skipped) and the step is `INCONCLUSIVE`, naming only the address or port — the guard's error text is not shown. Both run in addition to the built-in private/reserved-range check, never instead of it (that check's refusals stay `BLOCKED`, `down`). The CLI sets neither.
+
+Note: the policy message is distinct from a normal connection outcome, so the operator of a TURN server can learn which of the addresses it named your policy refused.
+
 ## Verdict changes in v0.4.0
 
 - TURN Allocate errors that were warn are now down (403/508/timeouts…); 486 stays warn.

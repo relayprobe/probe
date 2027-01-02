@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/relayprobe/probe/probe"
-	"github.com/relayprobe/probe/probe/netguard"
 )
 
 const (
@@ -71,7 +70,14 @@ func relayRoundTrip(ctx context.Context, t *txn, a *allocation, original netip.A
 	}
 
 	// R is server-supplied: vet it before anything is sent to it.
-	if err := netguard.AllowServerSupplied(r.Addr(), original, opts.AllowPrivate); err != nil {
+	if err := vetServerSupplied(ctx, r, original, opts, nil); err != nil {
+		switch {
+		case isPolicyRefusal(err):
+			// Our policy, not the server's failure: never down.
+			return loop(probe.StatusHealthy, "INCONCLUSIVE", fmt.Sprintf("relay test not run: this probe's policy does not allow contacting relay address %s", r))
+		case errors.Is(err, errInvalidPort):
+			return loop(probe.StatusDown, "MALFORMED", fmt.Sprintf("relay advertises invalid port 0 (%s)", r))
+		}
 		return loop(probe.StatusDown, "BLOCKED", fmt.Sprintf("relay advertises private address %s — check the server's external IP setting", r.Addr()))
 	}
 
@@ -104,7 +110,12 @@ func relayRoundTrip(ctx context.Context, t *txn, a *allocation, original netip.A
 	var pub netip.AddrPort
 	source := peerAddrRoute
 	srv := netip.AddrPortFrom(server.Addr().WithZone("").Unmap(), server.Port())
-	if srv.Addr().Is6() == r.Addr().Is6() {
+	// After a redirect srv is the alternate's IP (on stream transports with
+	// our fixed UDP port): server-supplied, so the caller's guard is asked.
+	// Its IP already passed netguard (as the target, or in dialAlternate).
+	// A refusal skips B's Binding; the fallbacks below pick the peer address.
+	srvAllowed := !guardRefuses(ctx, srv, opts)
+	if srvAllowed && srv.Addr().Is6() == r.Addr().Is6() {
 		if ap, ok := peerBinding(b, srv, time.Now().Add(min(peerBindingWait, time.Until(stop)/3))); ok {
 			pub, source = ap, peerAddrLearned
 		}

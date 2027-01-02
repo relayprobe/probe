@@ -5,6 +5,17 @@ All notable changes to `relayprobe` (formerly `tempophone-probe`) will be docume
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2027-01-02
+
+### Security
+- A hostile TURN server could make the probe connect to any public host and port by answering `300 Try Alternate` with an `ALTERNATE-SERVER` of its choosing (only private and reserved ranges were refused); over TCP/TLS the result revealed whether that port accepted a connection. Embedders can now restrict every server-supplied destination:
+  - `turn.Options.AlternatePorts` — the only ports a redirect may name (empty = any). It does not apply to the relayed address.
+  - `turn.Options.ServerSuppliedGuard func(ctx context.Context, addr netip.AddrPort) error` — called with the check's context; vets the `ALTERNATE-SERVER`, the relayed address (`XOR-RELAYED-ADDRESS`) and the address the relay test's peer socket sends its Binding to (the alternate's IP after a redirect), before anything is dialled or sent to them. nil = no extra restriction. The guard sees each address unmapped; for the IPv6 transition forms netguard decodes (6to4, NAT64 `64:ff9b::/96`, IPv4-compatible — reachable only for a private target with `AllowPrivate`) it is also asked about the embedded IPv4, and refusing either refuses the address. SIIT `::ffff:0:0/96` and NAT64 network-specific prefixes are not decoded.
+
+  A refused address is never contacted. A refusal by these options is the probe's own choice, so it never grades the check down: the redirect is not followed (or the relay test not run) and the step is `INCONCLUSIVE` (healthy), with distinct messages for a port not allowed and an address refused; the guard's error text is never shown. A refused peer-Binding address only skips that Binding. Both run after the built-in private/reserved-range check, never instead of it; its refusals stay `BLOCKED` (down). Defaults (and the CLI) are unchanged.
+- An `ALTERNATE-SERVER` or relayed address with port 0 is refused as `MALFORMED` (down) instead of being dialled.
+- `netguard.EmbeddedIPv4` exposes the embedded-IPv4 decoder for embedders writing their own policy.
+
 ## [0.4.0] - 2026-12-30
 
 Verdicts now say what they verified, and a credentialed TURN check proves media

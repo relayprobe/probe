@@ -126,6 +126,15 @@ func IsAlwaysRefused(a netip.Addr) bool {
 	return !a.IsValid() || alwaysRefused(a) || alwaysRefused(embeddedIPv4(a))
 }
 
+// EmbeddedIPv4 returns the IPv4 address embedded in a (IPv4-mapped,
+// IPv4-compatible ::a.b.c.d, NAT64 64:ff9b::/96, 6to4 2002::/16), or a itself,
+// unmapped and zone-free. Callers applying their own policy to a
+// server-supplied address check both forms, so a transition address cannot
+// reach an IPv4 host their policy refuses.
+func EmbeddedIPv4(a netip.Addr) netip.Addr {
+	return embeddedIPv4(a.WithZone("").Unmap())
+}
+
 // alwaysRefused reports addresses never acceptable as a server-supplied peer.
 func alwaysRefused(a netip.Addr) bool {
 	if a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsMulticast() ||
