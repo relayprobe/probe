@@ -300,16 +300,28 @@ func release(t *txn, a *allocation) probe.StepResult {
 // must pass vetServerSupplied against original (the target IP) — the
 // private/reserved check, then opts.AlternatePorts and opts.ServerSuppliedGuard
 // — before it is dialled; TLS verifies parsed.Host (the original hostname),
-// not the alternate's IP. On failure tx is nil and steps explain.
+// not the alternate's IP. On failure tx is nil and steps explain: a netguard
+// refusal is BLOCKED (down), port 0 MALFORMED (down), and a refusal by the
+// caller's policy INCONCLUSIVE (healthy — the probe's choice, not the
+// server's failure).
 func dialAlternate(ctx context.Context, parsed ParsedURL, original netip.Addr, alt netip.AddrPort, opts Options) (*txn, []probe.StepResult) {
 	ip := alt.Addr().WithZone("").Unmap()
 	alt = netip.AddrPortFrom(ip, alt.Port())
-	if err := vetServerSupplied(alt, original, opts, opts.AlternatePorts); err != nil {
-		msg := fmt.Sprintf("alternate server %s is not allowed (private or reserved range)", alt)
-		if errors.Is(err, errRefusedByPolicy) {
-			msg = fmt.Sprintf("alternate server %s is not allowed by this probe's policy", alt)
+	if err := vetServerSupplied(ctx, alt, original, opts, opts.AlternatePorts); err != nil {
+		step := probe.StepResult{Name: stepAlternate, Status: probe.StatusDown, Code: "BLOCKED",
+			Message: fmt.Sprintf("alternate server %s is not allowed (private or reserved range)", alt)}
+		switch {
+		case errors.Is(err, errInvalidPort):
+			step.Code, step.Message = "MALFORMED", fmt.Sprintf("alternate server %s has invalid port 0", alt)
+		case errors.Is(err, errPortNotAllowed):
+			// Our policy, not the server's failure: never down.
+			step.Status, step.Code = probe.StatusHealthy, "INCONCLUSIVE"
+			step.Message = fmt.Sprintf("redirect not followed: this probe's policy does not allow port %d (alternate server %s)", alt.Port(), alt)
+		case errors.Is(err, errRefusedByPolicy):
+			step.Status, step.Code = probe.StatusHealthy, "INCONCLUSIVE"
+			step.Message = fmt.Sprintf("redirect not followed: this probe's policy does not allow contacting alternate server %s", alt)
 		}
-		return nil, []probe.StepResult{{Name: stepAlternate, Status: probe.StatusDown, Code: "BLOCKED", Message: msg}}
+		return nil, []probe.StepResult{step}
 	}
 	conn, tlsStep, _, err := dialTransport(ctx, parsed, alt.String(), opts.Timeout)
 	var steps []probe.StepResult

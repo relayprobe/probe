@@ -3,6 +3,7 @@ package turn
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"slices"
@@ -59,13 +60,19 @@ type guardSpy struct {
 	mu   sync.Mutex
 	seen []netip.AddrPort
 	deny func(netip.AddrPort) bool
+	// noDeadline counts calls whose ctx had no deadline (the check's
+	// context always has one).
+	noDeadline int
 }
 
 const guardSecret = "internal-blocklist-entry-42"
 
-func (g *guardSpy) guard(ap netip.AddrPort) error {
+func (g *guardSpy) guard(ctx context.Context, ap netip.AddrPort) error {
 	g.mu.Lock()
 	g.seen = append(g.seen, ap)
+	if _, ok := ctx.Deadline(); !ok {
+		g.noDeadline++
+	}
 	g.mu.Unlock()
 	if g.deny != nil && g.deny(ap) {
 		return errors.New(guardSecret)
@@ -91,6 +98,20 @@ func redirectingTCP(t *testing.T, alt netip.AddrPort) *fakeServer {
 	return first
 }
 
+// policyInconclusive asserts a policy refusal graded as the probe's own
+// limit: step INCONCLUSIVE/healthy, never down, guard text not shown.
+func policyInconclusive(t *testing.T, res probe.CheckResult, step, msg string) {
+	t.Helper()
+	if res.Status == probe.StatusDown {
+		t.Errorf("a policy refusal graded the check down: %q %+v", res.Summary, res.Steps)
+	}
+	st, ok := findStep(res.Steps, step)
+	if !ok || st.Status != probe.StatusHealthy || st.Code != "INCONCLUSIVE" || !strings.Contains(st.Message, msg) {
+		t.Errorf("want an INCONCLUSIVE %s step containing %q: %+v", step, msg, res.Steps)
+	}
+	noLeak(t, res)
+}
+
 func noLeak(t *testing.T, res probe.CheckResult) {
 	t.Helper()
 	if strings.Contains(res.Summary, guardSecret) {
@@ -109,13 +130,13 @@ func TestAlternatePortsRefuseRedirect(t *testing.T) {
 		first := redirectingTCP(t, alt.addrPort())
 		res := Check(context.Background(), Options{URL: "turn:" + first.addr() + "?transport=tcp",
 			Timeout: 2 * time.Second, AllowPrivate: true, AlternatePorts: []uint16{3478, 5349}})
-		if res.Status != probe.StatusDown {
-			t.Errorf("status = %s: %+v", res.Status, res.Steps)
+		policyInconclusive(t, res, stepAlternate,
+			fmt.Sprintf("this probe's policy does not allow port %d (alternate server %s)", alt.addrPort().Port(), alt.addrPort()))
+		if res.Status != probe.StatusHealthy || res.Coverage != probe.CoverageReachability {
+			t.Errorf("got %s/%s, want healthy/reachability", res.Status, res.Coverage)
 		}
-		st, ok := findStep(res.Steps, stepAlternate)
-		if !ok || st.Status != probe.StatusDown || st.Code != "BLOCKED" || !strings.Contains(st.Message, alt.addrPort().String()) ||
-			!strings.Contains(st.Message, "not allowed by this probe's policy") {
-			t.Errorf("want a BLOCKED %s step: %+v", stepAlternate, res.Steps)
+		if !strings.Contains(res.Summary, "not followed (this probe's policy)") {
+			t.Errorf("summary %q lacks the policy note", res.Summary)
 		}
 		time.Sleep(50 * time.Millisecond)
 		if n := alt.n.Load(); n != 0 {
@@ -133,9 +154,7 @@ func TestAlternatePortsRefuseRedirect(t *testing.T) {
 		})
 		res := Check(context.Background(), Options{URL: "turn:" + first.addr(),
 			Timeout: 2 * time.Second, AllowPrivate: true, AlternatePorts: []uint16{3478}})
-		if !hasStep(res.Steps, stepAlternate, probe.StatusDown, "not allowed by this probe's policy") {
-			t.Errorf("want a BLOCKED %s step: %+v", stepAlternate, res.Steps)
-		}
+		policyInconclusive(t, res, stepAlternate, "this probe's policy does not allow port")
 		if n := len(alt.requests(stunMsgAllocateRequest)); n != 0 {
 			t.Errorf("alternate received %d Allocate requests, want 0", n)
 		}
@@ -163,20 +182,17 @@ func TestAlternatePortsRefuseRedirect(t *testing.T) {
 }
 
 func TestServerSuppliedGuardAlternate(t *testing.T) {
-	t.Run("refused: BLOCKED, no connection, error text not echoed", func(t *testing.T) {
+	t.Run("refused: inconclusive, no connection, error text not echoed", func(t *testing.T) {
 		alt := newAcceptCounter(t)
 		g := &guardSpy{deny: func(netip.AddrPort) bool { return true }}
 		first := redirectingTCP(t, alt.addrPort())
 		res := Check(context.Background(), Options{URL: "turn:" + first.addr() + "?transport=tcp",
 			Timeout: 2 * time.Second, AllowPrivate: true, ServerSuppliedGuard: g.guard})
-		if res.Status != probe.StatusDown {
-			t.Errorf("status = %s: %+v", res.Status, res.Steps)
+		policyInconclusive(t, res, stepAlternate,
+			"this probe's policy does not allow contacting alternate server "+alt.addrPort().String())
+		if g.noDeadline != 0 {
+			t.Errorf("guard got %d contexts without the check's deadline", g.noDeadline)
 		}
-		st, ok := findStep(res.Steps, stepAlternate)
-		if !ok || st.Code != "BLOCKED" || !strings.Contains(st.Message, alt.addrPort().String()) {
-			t.Errorf("want a BLOCKED %s step: %+v", stepAlternate, res.Steps)
-		}
-		noLeak(t, res)
 		if got := g.asked(); len(got) != 1 || got[0] != alt.addrPort() {
 			t.Errorf("guard asked %v, want [%v]", got, alt.addrPort())
 		}
@@ -209,7 +225,7 @@ func TestServerSuppliedGuardAlternate(t *testing.T) {
 
 	t.Run("a permissive guard never overrides netguard", func(t *testing.T) {
 		parsed := ParsedURL{Scheme: "turn", Host: "turn.example.com", Port: 3478, Transport: "udp"}
-		allowAll := func(netip.AddrPort) error { return nil }
+		allowAll := func(context.Context, netip.AddrPort) error { return nil }
 		for _, tc := range []struct {
 			original netip.Addr
 			alt      string
@@ -243,7 +259,7 @@ func TestServerSuppliedGuardAlternate(t *testing.T) {
 				t.Errorf("%s: dialled", alt)
 				tx.conn.Close()
 			}
-			if len(steps) != 1 || steps[0].Code != "BLOCKED" || !strings.Contains(steps[0].Message, "by this probe's policy") ||
+			if len(steps) != 1 || steps[0].Code != "INCONCLUSIVE" || !strings.Contains(steps[0].Message, "this probe's policy does not allow contacting") ||
 				strings.Contains(steps[0].Message, guardSecret) {
 				t.Errorf("%s: steps %+v", alt, steps)
 			}
@@ -282,7 +298,7 @@ func TestServerSuppliedGuardAlternate(t *testing.T) {
 			t.Error("dialled")
 			tx.conn.Close()
 		}
-		if len(steps) != 1 || steps[0].Code != "BLOCKED" {
+		if len(steps) != 1 || steps[0].Code != "INCONCLUSIVE" {
 			t.Errorf("steps %+v", steps)
 		}
 		if got := g.asked(); len(got) != 1 || got[0] != netip.MustParseAddrPort("8.8.4.4:3478") {
@@ -292,23 +308,20 @@ func TestServerSuppliedGuardAlternate(t *testing.T) {
 }
 
 func TestServerSuppliedGuardRelayed(t *testing.T) {
-	t.Run("refused relayed address: BLOCKED, nothing sent, released", func(t *testing.T) {
+	t.Run("refused relayed address: inconclusive, nothing sent, released", func(t *testing.T) {
 		s := newFakeUDPServer(t)
 		f := newFakeRelay(t, s, "127.0.0.1:0")
 		peers := spyOnPeers(t)
 		g := &guardSpy{deny: func(ap netip.AddrPort) bool { return ap == f.relayed() }}
 		opts := relayOpts(s)
 		opts.ServerSuppliedGuard = g.guard
+		opts.TrustPeerNetwork = true // even trusted: our policy is never the relay's fault
 		res := Check(context.Background(), opts)
-		if res.Status != probe.StatusDown {
-			t.Fatalf("status = %s: %+v", res.Status, res.Steps)
+		policyInconclusive(t, res, "Relay Round-trip",
+			"relay test not run: this probe's policy does not allow contacting relay address "+f.relayed().String())
+		if res.Status != probe.StatusHealthy || res.Coverage != probe.CoverageAllocation {
+			t.Errorf("got %s/%s, want healthy/allocation", res.Status, res.Coverage)
 		}
-		st, ok := findStep(res.Steps, "Relay Round-trip")
-		if !ok || st.Code != "BLOCKED" || !strings.Contains(st.Message, f.relayed().String()) ||
-			!strings.Contains(st.Message, "not allowed by this probe's policy") {
-			t.Errorf("want a BLOCKED relay step: %+v", res.Steps)
-		}
-		noLeak(t, res)
 		if n := len(peers()); n != 0 {
 			t.Errorf("peer sockets opened = %d", n)
 		}
@@ -387,4 +400,131 @@ func TestServerSuppliedGuardPeerBindingAfterRedirect(t *testing.T) {
 		t.Errorf("relay test did not run: %+v", res.Steps)
 	}
 	noLeak(t, res)
+}
+
+func TestServerSuppliedPolicyMore(t *testing.T) {
+	t.Run("relayed: a permissive guard never overrides netguard", func(t *testing.T) {
+		s := newFakeUDPServer(t)
+		s.handle(stunMsgBindingRequest, bindingEcho)
+		bad := netip.MustParseAddrPort("169.254.169.254:50000")
+		s.handle(stunMsgAllocateRequest, authFlow(func(r fakeRequest, _ int) []fakeReply {
+			return []fakeReply{{Data: stunMsg(stunMsgAllocateSuccess, r.TxID, xorAddrAttr(attrXORRelayedAddress, bad, r.TxID))}}
+		}))
+		s.handle(stunMsgRefreshRequest, refreshOK)
+		peers := spyOnPeers(t)
+		opts := relayOpts(s)
+		opts.ServerSuppliedGuard = func(context.Context, netip.AddrPort) error { return nil }
+		res := Check(context.Background(), opts)
+		if res.Status != probe.StatusDown ||
+			!hasStep(res.Steps, "Relay Round-trip", probe.StatusDown, "relay advertises private address 169.254.169.254") {
+			t.Errorf("got %s: %+v", res.Status, res.Steps)
+		}
+		if n := len(peers()); n != 0 {
+			t.Errorf("peer sockets opened = %d", n)
+		}
+	})
+
+	t.Run("tls redirect refused: no connection attempted", func(t *testing.T) {
+		pool, cert := testCert(t, "localhost")
+		setTestRootCAs(t, pool)
+		alt := newAcceptCounter(t)
+		first := newFakeTLSServer(t, goodOrOther(cert))
+		first.handle(stunMsgBindingRequest, bindingOK(netip.MustParseAddrPort("203.0.113.42:54321")))
+		first.handle(stunMsgAllocateRequest, func(r fakeRequest) []fakeReply {
+			return allocErrorFor(r, 300, "Try Alternate", alternateAttr(alt.addrPort()))
+		})
+		_, port, _ := net.SplitHostPort(first.addr())
+		for _, opts := range []Options{
+			{AlternatePorts: []uint16{5349}},
+			{ServerSuppliedGuard: func(context.Context, netip.AddrPort) error { return errors.New(guardSecret) }},
+		} {
+			opts.URL, opts.Resolver, opts.Timeout, opts.AllowPrivate = "turns:localhost:"+port, addrs("127.0.0.1"), 2*time.Second, true
+			res := Check(context.Background(), opts)
+			policyInconclusive(t, res, stepAlternate, "this probe's policy does not allow")
+		}
+		time.Sleep(50 * time.Millisecond)
+		if n := alt.n.Load(); n != 0 {
+			t.Errorf("alternate saw %d connection attempts, want 0", n)
+		}
+	})
+
+	t.Run("port and address refusals read differently", func(t *testing.T) {
+		parsed := ParsedURL{Scheme: "turn", Host: "turn.example.com", Port: 3478, Transport: "udp"}
+		alt := netip.MustParseAddrPort("8.8.4.4:3479")
+		_, byPort := dialAlternate(context.Background(), parsed, netip.MustParseAddr("1.1.1.1"), alt,
+			Options{Timeout: time.Second, AlternatePorts: []uint16{3478}})
+		_, byGuard := dialAlternate(context.Background(), parsed, netip.MustParseAddr("1.1.1.1"), alt,
+			Options{Timeout: time.Second, ServerSuppliedGuard: func(context.Context, netip.AddrPort) error { return errors.New(guardSecret) }})
+		if len(byPort) != 1 || !strings.Contains(byPort[0].Message, "does not allow port 3479") {
+			t.Errorf("port refusal: %+v", byPort)
+		}
+		if len(byGuard) != 1 || !strings.Contains(byGuard[0].Message, "does not allow contacting alternate server 8.8.4.4:3479") {
+			t.Errorf("guard refusal: %+v", byGuard)
+		}
+	})
+
+	t.Run("port 0 is malformed", func(t *testing.T) {
+		parsed := ParsedURL{Scheme: "turn", Host: "turn.example.com", Port: 3478, Transport: "udp"}
+		g := &guardSpy{}
+		tx, steps := dialAlternate(context.Background(), parsed, netip.MustParseAddr("1.1.1.1"),
+			netip.MustParseAddrPort("8.8.4.4:0"), Options{Timeout: time.Second, ServerSuppliedGuard: g.guard})
+		if tx != nil {
+			t.Error("dialled")
+			tx.conn.Close()
+		}
+		if len(steps) != 1 || steps[0].Status != probe.StatusDown || steps[0].Code != "MALFORMED" || !strings.Contains(steps[0].Message, "invalid port 0") {
+			t.Errorf("steps %+v", steps)
+		}
+		if n := len(g.asked()); n != 0 {
+			t.Errorf("guard asked %d times about port 0", n)
+		}
+	})
+
+	t.Run("relayed port 0 is malformed", func(t *testing.T) {
+		s := newFakeUDPServer(t)
+		s.handle(stunMsgBindingRequest, bindingEcho)
+		bad := netip.MustParseAddrPort("127.0.0.1:0")
+		s.handle(stunMsgAllocateRequest, authFlow(func(r fakeRequest, _ int) []fakeReply {
+			return []fakeReply{{Data: stunMsg(stunMsgAllocateSuccess, r.TxID, xorAddrAttr(attrXORRelayedAddress, bad, r.TxID))}}
+		}))
+		s.handle(stunMsgRefreshRequest, refreshOK)
+		peers := spyOnPeers(t)
+		res := Check(context.Background(), relayOpts(s))
+		if !hasStep(res.Steps, "Relay Round-trip", probe.StatusDown, "relay advertises invalid port 0") {
+			t.Errorf("steps %+v", res.Steps)
+		}
+		if n := len(peers()); n != 0 {
+			t.Errorf("peer sockets opened = %d", n)
+		}
+	})
+
+	t.Run("udp redirect: peer Binding destination asked and used", func(t *testing.T) {
+		second := newFakeUDPServer(t)
+		newFakeRelay(t, second, "127.0.0.1:0")
+		secondAP := netip.MustParseAddrPort(second.addr())
+		first := newFakeUDPServer(t)
+		first.handle(stunMsgBindingRequest, bindingEcho)
+		first.handle(stunMsgAllocateRequest, func(r fakeRequest) []fakeReply {
+			return allocErrorFor(r, 300, "Try Alternate", alternateAttr(secondAP))
+		})
+		g := &guardSpy{}
+		opts := relayOpts(first)
+		opts.ServerSuppliedGuard = g.guard
+		res := Check(context.Background(), opts)
+		if res.Status != probe.StatusHealthy || res.Coverage != probe.CoverageRelay {
+			t.Fatalf("got %s/%s: %+v", res.Status, res.Coverage, res.Steps)
+		}
+		n := 0
+		for _, ap := range g.asked() {
+			if ap == secondAP {
+				n++
+			}
+		}
+		if n < 2 { // once as the alternate, once as B's Binding destination
+			t.Errorf("guard asked about %v %d times, want ≥ 2 (asked %v)", secondAP, n, g.asked())
+		}
+		if k := len(second.requests(stunMsgBindingRequest)); k != 1 {
+			t.Errorf("alternate Bindings = %d, want 1 (B's)", k)
+		}
+	})
 }

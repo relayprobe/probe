@@ -33,30 +33,37 @@ type Options struct {
 	Resolver netguard.Resolver
 	// AlternatePorts, when non-empty, lists the only ports a 300 Try
 	// Alternate redirect may name; a redirect to any other port is not
-	// followed (step "Try Alternate", BLOCKED). It does not apply to the
-	// relayed address, whose port the server picks from its ephemeral range.
-	// Empty allows any port.
+	// followed. It does not apply to the relayed address, whose port the
+	// server picks from its ephemeral range. Empty allows any port.
 	AlternatePorts []uint16
 	// ServerSuppliedGuard, when set, vets every address a server tells the
 	// probe to contact — the ALTERNATE-SERVER of a redirect, the relayed
 	// address (XOR-RELAYED-ADDRESS) of the relay round-trip, and the address
 	// the relay test's peer socket sends its Binding to (the alternate's IP
 	// after a redirect; otherwise the target's own IP) — before anything is
-	// dialled or sent to it. A non-nil error refuses it and nothing is sent:
-	// a refused alternate or relayed address makes its step BLOCKED (down),
-	// naming only the address (the error's text is never shown); a refused
-	// Binding address only skips that Binding. It runs after, never instead
-	// of, the built-in private/reserved-range check
-	// (netguard.AllowServerSupplied).
+	// dialled or sent to it. ctx is the check's context (its deadline is the
+	// check's). A non-nil error refuses the address and nothing is sent to
+	// it. nil allows all.
 	//
-	// The guard sees the address unmapped and zone-free. For an IPv6
-	// transition address embedding an IPv4 (6to4, NAT64 64:ff9b::/96,
-	// IPv4-compatible — allowed through only for a private target with
-	// AllowPrivate) it is also asked about the embedded IPv4 with the same
-	// port, and a refusal of either refuses the address. The guard may be
-	// called from several goroutines and more than once per check. nil
-	// allows all.
-	ServerSuppliedGuard func(netip.AddrPort) error
+	// A refusal by AlternatePorts or the guard is this probe's choice, not
+	// the server's failure, so it never grades the check down: the redirect
+	// is not followed, or the relay test is not run, and the step is
+	// INCONCLUSIVE (healthy) with a message naming only the address (or the
+	// port) — the guard's error text is never shown. A refused Binding
+	// address only skips that Binding. Both run after, never instead of, the
+	// built-in private/reserved-range check (netguard.AllowServerSupplied),
+	// whose refusals stay BLOCKED (down); port 0 is refused as MALFORMED.
+	//
+	// The guard sees the address unmapped and zone-free. For the IPv6
+	// transition forms netguard decodes — 6to4 2002::/16, NAT64 well-known
+	// prefix 64:ff9b::/96 and IPv4-compatible ::/96, which reach the guard
+	// only for a private target with AllowPrivate — it is also asked about
+	// the embedded IPv4 with the same port, and a refusal of either refuses
+	// the address. Other translation forms, e.g. SIIT ::ffff:0:0/96 and NAT64
+	// network-specific prefixes, are not decoded: the guard sees only their
+	// IPv6 form. The guard may be called from several goroutines and more
+	// than once per check.
+	ServerSuppliedGuard func(ctx context.Context, addr netip.AddrPort) error
 }
 
 // Check runs a live STUN Binding check and, for turn:/turns: URLs, a lightweight
@@ -221,6 +228,9 @@ func runAllocation(ctx context.Context, tx *txn, o openAllocation, target, mappe
 		altTx, altSteps := dialAlternate(ctx, parsed, target, *alt, opts)
 		out.steps = append(out.steps, altSteps...)
 		if altTx == nil {
+			if len(altSteps) == 1 && altSteps[0].Code == "INCONCLUSIVE" {
+				out.note += ", not followed (this probe's policy)"
+			}
 			out.cov = probe.CoverageReachability
 			return out
 		}
