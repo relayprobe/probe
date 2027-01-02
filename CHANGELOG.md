@@ -10,9 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 - A hostile TURN server could make the probe connect to any public host and port by answering `300 Try Alternate` with an `ALTERNATE-SERVER` of its choosing (only private and reserved ranges were refused); over TCP/TLS the result revealed whether that port accepted a connection. Embedders can now restrict every server-supplied destination:
   - `turn.Options.AlternatePorts` — the only ports a redirect may name (empty = any). It does not apply to the relayed address.
-  - `turn.Options.ServerSuppliedGuard func(netip.AddrPort) error` — vets the `ALTERNATE-SERVER`, the relayed address (`XOR-RELAYED-ADDRESS`) and the address the relay test's peer socket sends its Binding to (the alternate's IP after a redirect), before anything is dialled or sent to them. nil = no extra restriction.
+  - `turn.Options.ServerSuppliedGuard func(netip.AddrPort) error` — vets the `ALTERNATE-SERVER`, the relayed address (`XOR-RELAYED-ADDRESS`) and the address the relay test's peer socket sends its Binding to (the alternate's IP after a redirect), before anything is dialled or sent to them. nil = no extra restriction. The guard sees each address unmapped; for an IPv6 transition address (6to4, NAT64, IPv4-compatible — reachable only for a private target with `AllowPrivate`) it is also asked about the embedded IPv4, and refusing either refuses the address.
 
   A refused alternate or relayed address is not contacted and its step is `BLOCKED` (`down`), naming only the address; the guard's error text is never shown. A refused peer-Binding address only skips that Binding. Both run after the built-in private/reserved-range check, never instead of it. Defaults (and the CLI) are unchanged.
+- `netguard.EmbeddedIPv4` exposes the embedded-IPv4 decoder for embedders writing their own policy.
 
 ## [0.4.0] - 2026-12-30
 

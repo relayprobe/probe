@@ -107,9 +107,10 @@ func relayRoundTrip(ctx context.Context, t *txn, a *allocation, original netip.A
 	source := peerAddrRoute
 	srv := netip.AddrPortFrom(server.Addr().WithZone("").Unmap(), server.Port())
 	// After a redirect srv is the alternate's IP (on stream transports with
-	// our fixed UDP port): server-supplied, so it is vetted like R. A refusal
-	// skips B's Binding; the fallbacks below pick the peer address.
-	srvAllowed := vetServerSupplied(srv, original, opts, nil) == nil
+	// our fixed UDP port): server-supplied, so the caller's guard is asked.
+	// Its IP already passed netguard (as the target, or in dialAlternate).
+	// A refusal skips B's Binding; the fallbacks below pick the peer address.
+	srvAllowed := !guardRefuses(srv, opts)
 	if srvAllowed && srv.Addr().Is6() == r.Addr().Is6() {
 		if ap, ok := peerBinding(b, srv, time.Now().Add(min(peerBindingWait, time.Until(stop)/3))); ok {
 			pub, source = ap, peerAddrLearned

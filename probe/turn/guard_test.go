@@ -166,9 +166,7 @@ func TestServerSuppliedGuardAlternate(t *testing.T) {
 	t.Run("refused: BLOCKED, no connection, error text not echoed", func(t *testing.T) {
 		alt := newAcceptCounter(t)
 		g := &guardSpy{deny: func(netip.AddrPort) bool { return true }}
-		// Sent as IPv4-mapped IPv6: the guard must see the normalised IPv4.
-		mappedAlt := netip.AddrPortFrom(netip.AddrFrom16(alt.addrPort().Addr().As16()), alt.addrPort().Port())
-		first := redirectingTCP(t, mappedAlt)
+		first := redirectingTCP(t, alt.addrPort())
 		res := Check(context.Background(), Options{URL: "turn:" + first.addr() + "?transport=tcp",
 			Timeout: 2 * time.Second, AllowPrivate: true, ServerSuppliedGuard: g.guard})
 		if res.Status != probe.StatusDown {
@@ -231,25 +229,64 @@ func TestServerSuppliedGuardAlternate(t *testing.T) {
 		}
 	})
 
-	t.Run("transition addresses are refused before the guard", func(t *testing.T) {
-		// 6to4, NAT64 and IPv4-compatible addresses embed an IPv4 a guard
-		// written for IPv4 prefixes would not match: netguard must refuse
-		// them first, so the guard only ever sees the real destination.
+	t.Run("transition addresses: guard sees the embedded IPv4", func(t *testing.T) {
+		// With AllowPrivate and a private target netguard lets 6to4, NAT64
+		// and IPv4-compatible addresses through; a guard written for IPv4
+		// must still catch the IPv4 they embed.
 		parsed := ParsedURL{Scheme: "turn", Host: "turn.example.com", Port: 3478, Transport: "udp"}
+		embedded := netip.MustParseAddrPort("8.8.8.8:3478")
 		for _, alt := range []string{"[2002:808:808::1]:3478", "[64:ff9b::808:808]:3478", "[::808:808]:3478"} {
-			g := &guardSpy{}
-			tx, steps := dialAlternate(context.Background(), parsed, netip.MustParseAddr("1.1.1.1"),
-				netip.MustParseAddrPort(alt), Options{Timeout: time.Second, ServerSuppliedGuard: g.guard})
+			g := &guardSpy{deny: func(ap netip.AddrPort) bool { return ap == embedded }}
+			tx, steps := dialAlternate(context.Background(), parsed, netip.MustParseAddr("10.0.0.5"),
+				netip.MustParseAddrPort(alt), Options{AllowPrivate: true, Timeout: time.Second, ServerSuppliedGuard: g.guard})
 			if tx != nil {
 				t.Errorf("%s: dialled", alt)
 				tx.conn.Close()
 			}
-			if len(steps) != 1 || steps[0].Code != "BLOCKED" {
+			if len(steps) != 1 || steps[0].Code != "BLOCKED" || !strings.Contains(steps[0].Message, "by this probe's policy") ||
+				strings.Contains(steps[0].Message, guardSecret) {
+				t.Errorf("%s: steps %+v", alt, steps)
+			}
+			if got := g.asked(); !slices.Contains(got, embedded) || !slices.Contains(got, netip.MustParseAddrPort(alt)) {
+				t.Errorf("%s: guard asked %v, want both the raw address and %v", alt, got, embedded)
+			}
+		}
+	})
+
+	t.Run("transition addresses to a public target: refused before the guard", func(t *testing.T) {
+		parsed := ParsedURL{Scheme: "turn", Host: "turn.example.com", Port: 3478, Transport: "udp"}
+		for _, alt := range []string{"[2002:808:808::1]:3478", "[64:ff9b::808:808]:3478", "[::808:808]:3478"} {
+			g := &guardSpy{}
+			tx, steps := dialAlternate(context.Background(), parsed, netip.MustParseAddr("1.1.1.1"),
+				netip.MustParseAddrPort(alt), Options{AllowPrivate: true, Timeout: time.Second, ServerSuppliedGuard: g.guard})
+			if tx != nil {
+				t.Errorf("%s: dialled", alt)
+				tx.conn.Close()
+			}
+			if len(steps) != 1 || !strings.Contains(steps[0].Message, "private or reserved range") {
 				t.Errorf("%s: steps %+v", alt, steps)
 			}
 			if got := g.asked(); len(got) != 0 {
 				t.Errorf("%s: guard asked %v before netguard refused", alt, got)
 			}
+		}
+	})
+
+	t.Run("IPv4-mapped alternate: guard sees plain IPv4", func(t *testing.T) {
+		parsed := ParsedURL{Scheme: "turn", Host: "turn.example.com", Port: 3478, Transport: "udp"}
+		g := &guardSpy{deny: func(netip.AddrPort) bool { return true }}
+		mappedAlt := netip.MustParseAddrPort("[::ffff:8.8.4.4]:3478")
+		tx, steps := dialAlternate(context.Background(), parsed, netip.MustParseAddr("1.1.1.1"), mappedAlt,
+			Options{Timeout: time.Second, ServerSuppliedGuard: g.guard})
+		if tx != nil {
+			t.Error("dialled")
+			tx.conn.Close()
+		}
+		if len(steps) != 1 || steps[0].Code != "BLOCKED" {
+			t.Errorf("steps %+v", steps)
+		}
+		if got := g.asked(); len(got) != 1 || got[0] != netip.MustParseAddrPort("8.8.4.4:3478") {
+			t.Errorf("guard asked %v, want [8.8.4.4:3478]", got)
 		}
 	})
 }

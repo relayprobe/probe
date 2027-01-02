@@ -76,7 +76,7 @@ Limitations:
 A TURN server chooses some of the addresses the probe contacts: the `ALTERNATE-SERVER` of a redirect, the relayed address of the relay test, and (after a redirect) the alternate's IP that the peer socket's Binding goes to. By default any public address and port is accepted, so a hostile server can point the probe at a host and port of its choosing (over TCP, the result shows whether that port accepted a connection). Services that run checks for untrusted users should restrict this:
 
 - `AlternatePorts []uint16` — the only ports a redirect may name (e.g. `3478, 5349, 443`). Not applied to the relayed address, whose port is ephemeral.
-- `ServerSuppliedGuard func(netip.AddrPort) error` — called for every server-supplied address before anything is sent to it (e.g. to apply your own blocklist). A non-nil error refuses it.
+- `ServerSuppliedGuard func(netip.AddrPort) error` — called for every server-supplied address before anything is sent to it (e.g. to apply your own blocklist). A non-nil error refuses it. For IPv6 transition addresses (6to4, NAT64, IPv4-compatible) it is asked about the embedded IPv4 as well.
 
 A refused address is never contacted; the step reports `BLOCKED` (`down`) naming only the address — the guard's error text is not shown. Both run in addition to the built-in private/reserved-range check, never instead of it. The CLI sets neither.
 

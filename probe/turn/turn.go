@@ -41,16 +41,21 @@ type Options struct {
 	// probe to contact — the ALTERNATE-SERVER of a redirect, the relayed
 	// address (XOR-RELAYED-ADDRESS) of the relay round-trip, and the address
 	// the relay test's peer socket sends its Binding to (the alternate's IP
-	// after a redirect; otherwise the target's own IP) — before
-	// anything is dialled or sent to it. A non-nil error refuses it: nothing
-	// is sent, and the step reports BLOCKED naming only the address (the
-	// error's text is never shown). It runs after, never instead of, the
-	// built-in private/reserved-range check (netguard.AllowServerSupplied).
-	// The address is exactly what would be contacted: unmapped and
-	// zone-free (IPv6 transition addresses embedding an IPv4 — 6to4, NAT64,
-	// IPv4-compatible — are refused before the guard is asked). The guard
-	// may be called from several goroutines and more than once per check.
-	// nil allows all.
+	// after a redirect; otherwise the target's own IP) — before anything is
+	// dialled or sent to it. A non-nil error refuses it and nothing is sent:
+	// a refused alternate or relayed address makes its step BLOCKED (down),
+	// naming only the address (the error's text is never shown); a refused
+	// Binding address only skips that Binding. It runs after, never instead
+	// of, the built-in private/reserved-range check
+	// (netguard.AllowServerSupplied).
+	//
+	// The guard sees the address unmapped and zone-free. For an IPv6
+	// transition address embedding an IPv4 (6to4, NAT64 64:ff9b::/96,
+	// IPv4-compatible — allowed through only for a private target with
+	// AllowPrivate) it is also asked about the embedded IPv4 with the same
+	// port, and a refusal of either refuses the address. The guard may be
+	// called from several goroutines and more than once per check. nil
+	// allows all.
 	ServerSuppliedGuard func(netip.AddrPort) error
 }
 
